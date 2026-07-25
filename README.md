@@ -1,0 +1,63 @@
+# Terminal Auto-Enter
+
+Auto-press **Enter** in as many terminals as you want, on an interval you choose, **without ever stealing focus**. Built for people who run [Claude Code](https://claude.com/claude-code) (or any interactive CLI) in several tabs and are tired of clicking Enter on every prompt.
+
+It injects the Enter keypress **directly into each terminal's input buffer**, so you can keep browsing, typing, and using your PC normally while it keeps confirming prompts in only the tabs you picked.
+
+![status](https://img.shields.io/badge/platform-Windows%2010%2F11-blue) ![python](https://img.shields.io/badge/python-3.8%2B-green) ![license](https://img.shields.io/badge/license-MIT-lightgrey)
+
+## Features
+
+- **Zero interruption.** No focus stealing, no fake global keystrokes. Your other windows are never touched.
+- **Multi-terminal.** Feed 2, 3, or however many terminals at once, each targeted individually.
+- **Works with Windows Terminal** (tabbed PowerShell / CMD) **and classic consoles.**
+- **Smart tab labels.** Each row shows the shell, the working folder, the tab title, and what is running inside (Claude shows as `[node]`) so you can tell sessions apart.
+- **Simple.** One small always-on-top window: pick tabs, set an interval, Start.
+
+## How it works
+
+For each selected terminal the app briefly `AttachConsole()`s to that shell's console, opens its input buffer via `CONIN$`, and `WriteConsoleInput()`s an Enter key event, then detaches. This writes straight into the console's input queue, which is why it needs no focus and never disturbs your other windows. It works on Windows Terminal too, because the injection targets the underlying pseudo-console (ConPTY) input buffer directly.
+
+## Install
+
+**Option A: Installer (recommended)**
+Download the latest `TerminalAutoEnter-Setup.exe` from the [Releases](https://github.com/dahbimoad/TerminalAutoEnter/releases) page and run it (next, next, install). Launch it from the Start Menu. Uninstall any time from *Settings > Apps* or the Start Menu uninstaller.
+
+**Option B: Run from source**
+Requires [Python 3.8+](https://www.python.org/) (tkinter is included with the standard Windows installer).
+
+```powershell
+git clone https://github.com/dahbimoad/TerminalAutoEnter.git
+cd TerminalAutoEnter
+# double-click "Start Auto-Enter.bat", or:
+pythonw auto_enter.pyw
+```
+
+## Usage
+
+1. Open your terminals and start your Claude sessions (as many tabs as you like).
+2. Launch **Terminal Auto-Enter**.
+3. Click **Refresh list**. Each row is one terminal, for example:
+   ```
+   pid 4156   WT powershell   Desktop\My Project   'building the app'   [node]
+   ```
+4. `Ctrl`/`Shift`-click to select the terminals you want fed.
+5. Set the interval in seconds (default 3) and click **Start**.
+
+It now taps Enter only in those terminals. Click **Stop** any time. Opened or closed tabs? Click **Refresh list** again.
+
+> Tip: the **working folder** shown in each row is usually the clearest way to tell two Claude sessions apart.
+
+## Requirements
+
+- Windows 10 or 11
+- Python 3.8+ (only for running from source; the installer bundles everything)
+
+## Notes
+
+- Sending Enter to a terminal that is not at a prompt just submits a blank line, which is harmless.
+- If a tab shows no title right after opening, give it a few seconds and click Refresh (shells take a moment to report their title).
+
+## License
+
+[MIT](LICENSE) © Dahbi Moad

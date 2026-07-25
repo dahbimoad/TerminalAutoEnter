@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Inno Setup / installer output
+Output/
+installer/Output/
+*Setup.exe
+*-setup.exe
+
+# Editor / OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.log
