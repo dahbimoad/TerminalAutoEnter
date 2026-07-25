@@ -11,7 +11,9 @@ Set-Location -Path $PSScriptRoot
 
 Write-Host "==> [1/3] Building standalone exe with PyInstaller..." -ForegroundColor Cyan
 python -m PyInstaller --noconfirm --onefile --windowed --name TerminalAutoEnter `
-    --icon assets\icon.ico --add-data "assets\icon.ico;assets" auto_enter.pyw
+    --icon assets\icon.ico `
+    --add-data "assets\icon.ico;assets" `
+    --add-data "assets\icon_40.png;assets" auto_enter.pyw
 if (-not (Test-Path "dist\TerminalAutoEnter.exe")) { throw "PyInstaller build failed." }
 
 Write-Host "==> [2/3] Locating Inno Setup compiler (ISCC.exe)..." -ForegroundColor Cyan

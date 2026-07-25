@@ -398,8 +398,30 @@ def find_targets():
 
 
 # ---------------------------------------------------------------------------
-# GUI
+# GUI  —  modern dark theme
 # ---------------------------------------------------------------------------
+BG = "#0D1117"        # window background
+PANEL = "#161B22"     # raised panels (log, entry)
+LIST_BG = "#11161D"   # terminal list background
+BORDER = "#30363D"
+HOVER = "#21262D"
+FG = "#E6EDF3"        # primary text
+MUTED = "#8B949E"     # secondary text
+GREEN = "#3ECF8E"     # accent / Start / running
+GREEN_D = "#33B77C"
+BLUE = "#58A6FF"
+RED = "#F85149"       # Stop
+RED_D = "#DA3A32"
+SEL_BG = "#183D2C"    # selected row (green tint = "will be fed")
+SEL_FG = "#56E0A0"
+
+FONT_UI = ("Segoe UI", 10)
+FONT_SEMI = ("Segoe UI Semibold", 10)
+FONT_TITLE = ("Segoe UI Semibold", 15)
+FONT_SUB = ("Segoe UI", 9)
+FONT_MONO = ("Consolas", 9)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -409,56 +431,191 @@ class App:
         self.targets = []  # parallel to listbox rows: dicts {pid,label,kind}
 
         root.title("Terminal Auto-Enter")
-        root.geometry("660x470")
-        root.minsize(520, 400)
+        root.geometry("700x680")
+        root.minsize(580, 600)
+        root.configure(bg=BG)
         try:
             root.iconbitmap(resource_path("assets", "icon.ico"))
         except Exception:
             pass
+        self._build_style()
 
-        pad = {"padx": 8, "pady": 4}
+        # ---- Header ----
+        header = ttk.Frame(root, style="TFrame")
+        header.pack(fill="x", padx=20, pady=(18, 12))
+        self.logo_img = None
+        try:
+            self.logo_img = tk.PhotoImage(file=resource_path("assets", "icon_40.png"))
+            ttk.Label(header, image=self.logo_img, style="TLabel").pack(side="left")
+        except Exception:
+            pass
+        titlebox = ttk.Frame(header, style="TFrame")
+        titlebox.pack(side="left", padx=(14, 0))
+        ttk.Label(titlebox, text="Terminal Auto-Enter",
+                  style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titlebox,
+                  text="Auto-press Enter in your terminals, zero interruption",
+                  style="Sub.TLabel").pack(anchor="w", pady=(1, 0))
 
-        top = ttk.Frame(root)
-        top.pack(fill="x", **pad)
-        ttk.Label(
-            top,
-            text="Select the Claude terminals to feed Enter (Ctrl/Shift-click for multiple):",
-        ).pack(anchor="w")
+        tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
 
-        mid = ttk.Frame(root)
-        mid.pack(fill="both", expand=True, **pad)
-        self.listbox = tk.Listbox(mid, selectmode=tk.MULTIPLE, activestyle="none")
-        self.listbox.pack(side="left", fill="both", expand=True)
-        sb = ttk.Scrollbar(mid, command=self.listbox.yview)
-        sb.pack(side="right", fill="y")
+        # ---- Activity (packed bottom-up so it never gets clipped) ----
+        act = ttk.Frame(root, style="TFrame")
+        act.pack(side="bottom", fill="x", padx=20, pady=(0, 16))
+        ttk.Label(act, text="Activity", style="Head.TLabel").pack(anchor="w",
+                                                                  pady=(0, 6))
+        logframe = tk.Frame(act, bg=PANEL, highlightbackground=BORDER,
+                            highlightthickness=1, bd=0)
+        logframe.pack(fill="both", expand=True)
+        self.log = tk.Text(logframe, height=5, state="disabled", wrap="word",
+                           bg=PANEL, fg=MUTED, font=FONT_MONO, bd=0,
+                           highlightthickness=0, relief="flat", padx=10, pady=8)
+        self.log.pack(fill="both", expand=True)
+
+        # ---- Action bar ----
+        action = ttk.Frame(root, style="TFrame")
+        action.pack(side="bottom", fill="x", padx=20, pady=(16, 10))
+        self.start_btn = ttk.Button(action, text="▶  Start",
+                                    style="Accent.TButton", command=self.toggle)
+        self.start_btn.pack(side="left")
+        self.dot = tk.Label(action, text="●", bg=BG, fg=MUTED,
+                            font=("Segoe UI", 11))
+        self.dot.pack(side="left", padx=(16, 5))
+        self.status = tk.Label(action, text="Stopped", bg=BG, fg=MUTED,
+                               font=FONT_SEMI)
+        self.status.pack(side="left")
+        self.sel_lbl = ttk.Label(action, text="0 selected", style="Sub.TLabel")
+        self.sel_lbl.pack(side="right")
+
+        # ---- Body (fills the middle) ----
+        body = ttk.Frame(root, style="TFrame")
+        body.pack(side="top", fill="both", expand=True, padx=20, pady=(14, 0))
+
+        head = ttk.Frame(body, style="TFrame")
+        head.pack(fill="x")
+        ttk.Label(head, text="Terminals", style="Head.TLabel").pack(side="left")
+        self.found_lbl = ttk.Label(head, text="", style="Sub.TLabel")
+        self.found_lbl.pack(side="right")
+        ttk.Label(head, text="Ctrl / Shift-click to pick several",
+                  style="Sub.TLabel").pack(side="right", padx=(0, 12))
+
+        card = tk.Frame(body, bg=LIST_BG, highlightbackground=BORDER,
+                        highlightthickness=1, bd=0)
+        card.pack(fill="both", expand=True, pady=(8, 0))
+        self.listbox = tk.Listbox(
+            card, selectmode=tk.MULTIPLE, activestyle="none", height=8,
+            bg=LIST_BG, fg=FG, font=FONT_MONO, bd=0, highlightthickness=0,
+            relief="flat", selectbackground=SEL_BG, selectforeground=SEL_FG,
+        )
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select)
+        sb = ttk.Scrollbar(card, style="Vertical.TScrollbar",
+                           command=self.listbox.yview)
+        sb.pack(side="right", fill="y", padx=(0, 3), pady=6)
         self.listbox.config(yscrollcommand=sb.set)
 
-        ctl = ttk.Frame(root)
-        ctl.pack(fill="x", **pad)
-        ttk.Button(ctl, text="Refresh list", command=self.refresh).pack(side="left")
-        ttk.Label(ctl, text="   Interval (sec):").pack(side="left")
+        # ---- Controls ----
+        ctl = ttk.Frame(body, style="TFrame")
+        ctl.pack(fill="x", pady=(14, 0))
+        self.refresh_btn = ttk.Button(ctl, text="↻  Refresh",
+                                      style="Ghost.TButton", command=self.refresh)
+        self.refresh_btn.pack(side="left")
+        ttk.Label(ctl, text="Interval", style="Sub.TLabel").pack(side="left", padx=(18, 8))
         self.interval_var = tk.StringVar(value="3")
-        ttk.Entry(ctl, textvariable=self.interval_var, width=6).pack(side="left")
+        ttk.Entry(ctl, textvariable=self.interval_var, width=5,
+                  style="Dark.TEntry", justify="center").pack(side="left")
+        ttk.Label(ctl, text="sec", style="Sub.TLabel").pack(side="left", padx=(8, 0))
         self.topmost_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            ctl, text="Always on top", variable=self.topmost_var,
-            command=self.toggle_topmost,
-        ).pack(side="left", padx=8)
-
-        run = ttk.Frame(root)
-        run.pack(fill="x", **pad)
-        self.start_btn = ttk.Button(run, text="▶ Start", command=self.toggle)
-        self.start_btn.pack(side="left")
-        self.status = ttk.Label(run, text="Stopped", foreground="#888")
-        self.status.pack(side="left", padx=10)
-
-        ttk.Label(root, text="Activity:").pack(anchor="w", padx=8)
-        self.log = tk.Text(root, height=6, state="disabled", wrap="word")
-        self.log.pack(fill="both", expand=False, padx=8, pady=(0, 8))
+        ttk.Checkbutton(ctl, text="Always on top", variable=self.topmost_var,
+                        style="Switch.TCheckbutton",
+                        command=self.toggle_topmost).pack(side="right")
 
         self.toggle_topmost()
         self.refresh()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(10, self._dark_titlebar)
+
+    def _dark_titlebar(self):
+        """Paint the native title bar dark to match the app (Win10 20H1+/Win11)."""
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                hwnd = self.root.winfo_id()
+            dwm = ctypes.WinDLL("dwmapi")
+            value = ctypes.c_int(1)
+            # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); 19 = older.
+            for attr in (20, 19):
+                hr = dwm.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
+                )
+                if hr == 0:
+                    break
+            # force the frame to repaint with the new attribute
+            self.root.withdraw()
+            self.root.deiconify()
+            self.toggle_topmost()
+        except Exception:
+            pass
+
+    def _build_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(".", background=BG, foreground=FG, font=FONT_UI)
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=FG, font=FONT_UI)
+        style.configure("Title.TLabel", foreground=FG, font=FONT_TITLE)
+        style.configure("Sub.TLabel", foreground=MUTED, font=FONT_SUB)
+        style.configure("Head.TLabel", foreground=FG, font=FONT_SEMI)
+
+        style.configure("Accent.TButton", background=GREEN, foreground="#08130D",
+                        font=FONT_SEMI, padding=(22, 10), borderwidth=0,
+                        relief="flat", focuscolor=GREEN)
+        style.map("Accent.TButton",
+                  background=[("active", GREEN_D), ("pressed", GREEN_D)],
+                  foreground=[("disabled", "#5a6b62")])
+
+        style.configure("Danger.TButton", background=RED, foreground="#FFFFFF",
+                        font=FONT_SEMI, padding=(22, 10), borderwidth=0,
+                        relief="flat", focuscolor=RED)
+        style.map("Danger.TButton",
+                  background=[("active", RED_D), ("pressed", RED_D)])
+
+        style.configure("Ghost.TButton", background=PANEL, foreground=FG,
+                        font=FONT_UI, padding=(14, 8), borderwidth=1,
+                        relief="flat", focuscolor=PANEL, bordercolor=BORDER)
+        style.map("Ghost.TButton",
+                  background=[("active", HOVER)],
+                  bordercolor=[("active", MUTED)])
+
+        style.configure("Dark.TEntry", fieldbackground=PANEL, foreground=FG,
+                        insertcolor=FG, bordercolor=BORDER, lightcolor=BORDER,
+                        darkcolor=BORDER, borderwidth=1, padding=6)
+        style.map("Dark.TEntry", bordercolor=[("focus", GREEN)],
+                  lightcolor=[("focus", GREEN)], darkcolor=[("focus", GREEN)])
+
+        style.configure("Switch.TCheckbutton", background=BG, foreground=MUTED,
+                        focuscolor=BG, font=FONT_SUB)
+        style.map("Switch.TCheckbutton",
+                  background=[("active", BG)], foreground=[("active", FG)],
+                  indicatorcolor=[("selected", GREEN), ("!selected", BORDER)])
+
+        style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=MUTED, relief="flat",
+                        arrowsize=13)
+        style.map("Vertical.TScrollbar", background=[("active", MUTED)])
+
+    def set_status(self, running, n=0):
+        if running:
+            plural = "s" if n != 1 else ""
+            self.dot.config(fg=GREEN)
+            self.status.config(text=f"Running · {n} terminal{plural}", fg=GREEN)
+        else:
+            self.dot.config(fg=MUTED)
+            self.status.config(text="Stopped", fg=MUTED)
+
+    def _on_select(self, _event=None):
+        n = len(self.listbox.curselection())
+        self.sel_lbl.config(text=f"{n} selected")
 
     def toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost_var.get())
@@ -479,6 +636,8 @@ class App:
         for i, t in enumerate(self.targets):
             if t["pid"] in prev:
                 self.listbox.selection_set(i)
+        self.found_lbl.config(text=f"{len(self.targets)} found")
+        self._on_select()
         wt = sum(1 for t in self.targets if t["kind"] == "wt")
         cc = len(self.targets) - wt
         self.log_msg(f"Found {len(self.targets)} terminal(s): {wt} WT tab(s), {cc} classic.")
@@ -505,9 +664,9 @@ class App:
         ]
         self.stop_evt.clear()
         self.running = True
-        self.start_btn.config(text="■ Stop")
-        self.status.config(text=f"Running → {len(targets)} terminal(s)", foreground="#2a7")
-        self.log_msg(f"Started. Enter every {interval}s to {len(targets)} terminal(s).")
+        self.start_btn.config(text="■  Stop", style="Danger.TButton")
+        self.set_status(True, len(targets))
+        self.log_msg(f"Started. Enter every {interval:g}s to {len(targets)} terminal(s).")
         self.worker = threading.Thread(
             target=self._loop, args=(targets, interval), daemon=True
         )
@@ -516,8 +675,8 @@ class App:
     def stop(self):
         self.stop_evt.set()
         self.running = False
-        self.start_btn.config(text="▶ Start")
-        self.status.config(text="Stopped", foreground="#888")
+        self.start_btn.config(text="▶  Start", style="Accent.TButton")
+        self.set_status(False)
         self.log_msg("Stopped.")
 
     def _loop(self, targets, interval):
@@ -527,7 +686,7 @@ class App:
                 if not ok:
                     self.root.after(
                         0, self.log_msg,
-                        f"⚠ pid {pid} ({title}) not reachable — tab closed? Refresh.",
+                        f"⚠ pid {pid} ({title}) not reachable, tab closed? Refresh.",
                     )
             self.stop_evt.wait(interval)
 
