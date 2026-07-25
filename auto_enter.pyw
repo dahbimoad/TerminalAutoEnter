@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 
 def resource_path(*parts):
@@ -67,8 +67,11 @@ kernel32.GetConsoleTitleW.restype = wt.DWORD
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
+PROCESS_TERMINATE = 0x0001
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+kernel32.TerminateProcess.restype = wt.BOOL
 kernel32.ReadProcessMemory.argtypes = [
     wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
@@ -303,6 +306,42 @@ def get_process_cwd(pid):
         kernel32.CloseHandle(h)
 
 
+def kill_process_tree(pid):
+    """
+    Terminate `pid` and every process running under it (the shell plus whatever
+    it launched). Descendants are killed first so a dying shell cannot leave
+    orphans behind. Returns the number of processes actually terminated.
+    """
+    procs = snapshot_processes()
+    children = {}
+    for cpid, (_n, parent) in procs.items():
+        children.setdefault(parent, []).append(cpid)
+
+    order = []          # deepest-first kill order
+    stack = [pid]
+    seen = {pid}
+    while stack:
+        p = stack.pop()
+        order.append(p)
+        for c in children.get(p, []):
+            if c not in seen:
+                seen.add(c)
+                stack.append(c)
+    order.reverse()
+
+    killed = 0
+    for p in order:
+        h = kernel32.OpenProcess(PROCESS_TERMINATE, False, p)
+        if not h:
+            continue
+        try:
+            if kernel32.TerminateProcess(h, 1):
+                killed += 1
+        finally:
+            kernel32.CloseHandle(h)
+    return killed
+
+
 def _console_title(pid):
     """Read the console/tab title for a shell pid (best-effort, for labels)."""
     with _console_lock:
@@ -429,10 +468,11 @@ class App:
         self.worker = None
         self.stop_evt = threading.Event()
         self.targets = []  # parallel to listbox rows: dicts {pid,label,kind}
+        self.active = []   # (pid, label) currently being fed by the worker
 
         root.title("Terminal Auto-Enter")
-        root.geometry("700x680")
-        root.minsize(580, 600)
+        root.geometry("910x884")
+        root.minsize(754, 780)
         root.configure(bg=BG)
         try:
             root.iconbitmap(resource_path("assets", "icon.ico"))
@@ -520,12 +560,16 @@ class App:
         self.refresh_btn = ttk.Button(ctl, text="↻  Refresh",
                                       style="Ghost.TButton", command=self.refresh)
         self.refresh_btn.pack(side="left")
+        self.kill_btn = ttk.Button(ctl, text="✕  Kill selected",
+                                   style="GhostDanger.TButton",
+                                   command=self.kill_selected)
+        self.kill_btn.pack(side="left", padx=(8, 0))
         ttk.Label(ctl, text="Interval", style="Sub.TLabel").pack(side="left", padx=(18, 8))
         self.interval_var = tk.StringVar(value="3")
         ttk.Entry(ctl, textvariable=self.interval_var, width=5,
                   style="Dark.TEntry", justify="center").pack(side="left")
         ttk.Label(ctl, text="sec", style="Sub.TLabel").pack(side="left", padx=(8, 0))
-        self.topmost_var = tk.BooleanVar(value=True)
+        self.topmost_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(ctl, text="Always on top", variable=self.topmost_var,
                         style="Switch.TCheckbutton",
                         command=self.toggle_topmost).pack(side="right")
@@ -587,6 +631,15 @@ class App:
                   background=[("active", HOVER)],
                   bordercolor=[("active", MUTED)])
 
+        # Same weight as Ghost, red lettering: destructive but not the main action.
+        style.configure("GhostDanger.TButton", background=PANEL, foreground=RED,
+                        font=FONT_UI, padding=(14, 8), borderwidth=1,
+                        relief="flat", focuscolor=PANEL, bordercolor=BORDER)
+        style.map("GhostDanger.TButton",
+                  background=[("active", HOVER)],
+                  foreground=[("active", RED_D)],
+                  bordercolor=[("active", RED)])
+
         style.configure("Dark.TEntry", fieldbackground=PANEL, foreground=FG,
                         insertcolor=FG, bordercolor=BORDER, lightcolor=BORDER,
                         darkcolor=BORDER, borderwidth=1, padding=6)
@@ -642,6 +695,43 @@ class App:
         cc = len(self.targets) - wt
         self.log_msg(f"Found {len(self.targets)} terminal(s): {wt} WT tab(s), {cc} classic.")
 
+    def kill_selected(self):
+        """Close the selected terminals: terminate each shell and everything
+        running inside it. Destructive, so it asks first."""
+        sel = self.listbox.curselection()
+        if not sel:
+            self.log_msg("Nothing selected. Pick the terminals to close first.")
+            return
+        chosen = [self.targets[i] for i in sel]
+        plural = "s" if len(chosen) != 1 else ""
+        listing = "\n".join(f"  pid {t['pid']}   {t['label'][:55]}" for t in chosen)
+        if not messagebox.askyesno(
+            f"Close {len(chosen)} terminal{plural}?",
+            f"This kills each shell and everything running inside it. "
+            f"Unsaved work in those terminals is lost.\n\n{listing}",
+            icon="warning", default="no", parent=self.root,
+        ):
+            return
+
+        killed_pids = set()
+        for t in chosen:
+            n = kill_process_tree(t["pid"])
+            if n:
+                killed_pids.add(t["pid"])
+                extra = f" (+{n - 1} child process(es))" if n > 1 else ""
+                self.log_msg(f"Closed pid {t['pid']}  {t['label'][:40]}{extra}")
+            else:
+                self.log_msg(f"⚠ Could not close pid {t['pid']}, already gone or access denied.")
+
+        if self.running and killed_pids:
+            self.active = [x for x in self.active if x[0] not in killed_pids]
+            if self.active:
+                self.set_status(True, len(self.active))
+            else:
+                self.log_msg("No terminals left to feed.")
+                self.stop()
+        self.refresh()
+
     def toggle(self):
         if self.running:
             self.stop()
@@ -662,13 +752,14 @@ class App:
             (self.targets[i]["pid"], self.targets[i]["label"][:40])
             for i in sel
         ]
+        self.active = targets
         self.stop_evt.clear()
         self.running = True
         self.start_btn.config(text="■  Stop", style="Danger.TButton")
         self.set_status(True, len(targets))
         self.log_msg(f"Started. Enter every {interval:g}s to {len(targets)} terminal(s).")
         self.worker = threading.Thread(
-            target=self._loop, args=(targets, interval), daemon=True
+            target=self._loop, args=(interval,), daemon=True
         )
         self.worker.start()
 
@@ -679,9 +770,10 @@ class App:
         self.set_status(False)
         self.log_msg("Stopped.")
 
-    def _loop(self, targets, interval):
+    def _loop(self, interval):
         while not self.stop_evt.is_set():
-            for pid, title in targets:
+            # copy: kill_selected() can drop entries from self.active mid-run
+            for pid, title in list(self.active):
                 ok = send_enter_to_pid(pid)
                 if not ok:
                     self.root.after(

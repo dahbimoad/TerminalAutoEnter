@@ -12,7 +12,8 @@ It injects the Enter keypress **directly into each terminal's input buffer**, so
 - **Multi-terminal.** Feed 2, 3, or however many terminals at once, each targeted individually.
 - **Works with Windows Terminal** (tabbed PowerShell / CMD) **and classic consoles.**
 - **Smart tab labels.** Each row shows the shell, the working folder, the tab title, and what is running inside (Claude shows as `[node]`) so you can tell sessions apart.
-- **Simple.** One small always-on-top window: pick tabs, set an interval, Start.
+- **Close terminals from the app.** Select any rows and hit **Kill selected** to close those terminals (and whatever is running inside them) without hunting for the right tab.
+- **Simple.** One window: pick tabs, set an interval, Start. Always-on-top is there if you want it, off by default.
 
 ## How it works
 
@@ -37,14 +38,16 @@ pythonw auto_enter.pyw
 
 1. Open your terminals and start your Claude sessions (as many tabs as you like).
 2. Launch **Terminal Auto-Enter**.
-3. Click **Refresh list**. Each row is one terminal, for example:
+3. Click **Refresh**. Each row is one terminal, for example:
    ```
    pid 4156   WT powershell   Desktop\My Project   'building the app'   [node]
    ```
 4. `Ctrl`/`Shift`-click to select the terminals you want fed.
 5. Set the interval in seconds (default 3) and click **Start**.
 
-It now taps Enter only in those terminals. Click **Stop** any time. Opened or closed tabs? Click **Refresh list** again.
+It now taps Enter only in those terminals. Click **Stop** any time. Opened or closed tabs? Click **Refresh** again.
+
+To close terminals you are done with, select them and click **Kill selected**. It asks for confirmation, then terminates each shell and everything running inside it, so anything unsaved in those terminals is lost.
 
 > Tip: the **working folder** shown in each row is usually the clearest way to tell two Claude sessions apart.
 
