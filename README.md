@@ -48,6 +48,16 @@ It now taps Enter only in those terminals. Click **Stop** any time. Opened or cl
 
 > Tip: the **working folder** shown in each row is usually the clearest way to tell two Claude sessions apart.
 
+## Build the installer yourself
+
+Requires Python 3.8+, [PyInstaller](https://pyinstaller.org/) (`pip install pyinstaller`), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+This bundles `auto_enter.pyw` into a standalone `dist\TerminalAutoEnter.exe` and compiles `installer\Output\TerminalAutoEnter-Setup-*.exe`.
+
 ## Requirements
 
 - Windows 10 or 11

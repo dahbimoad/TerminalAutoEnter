@@ -14,10 +14,19 @@ Pick your Claude terminals from the list, set an interval, hit Start.
 
 import ctypes
 import ctypes.wintypes as wt
+import os
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk
+
+
+def resource_path(*parts):
+    """Locate a bundled resource whether running from source or a PyInstaller
+    onefile build (which unpacks data into sys._MEIPASS)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
 
 # ---------------------------------------------------------------------------
 # Win32 plumbing
@@ -402,6 +411,10 @@ class App:
         root.title("Terminal Auto-Enter")
         root.geometry("660x470")
         root.minsize(520, 400)
+        try:
+            root.iconbitmap(resource_path("assets", "icon.ico"))
+        except Exception:
+            pass
 
         pad = {"padx": 8, "pady": 4}
 
