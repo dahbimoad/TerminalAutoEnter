@@ -9,7 +9,9 @@ AttachConsole + WriteConsoleInput. That means:
   * It NEVER steals focus. You can browse, type, watch videos while it runs.
   * Enter goes into the console input buffer regardless of which window is active.
 
-Pick your Claude terminals from the list, set an interval, hit Start.
+Pick your Claude terminals from the list, set an interval, hit Start. Ctrl+Alt+S
+works from anywhere: it feeds every terminal it finds (sub-terminals excluded)
+and stops again, so you never have to come back to the window.
 """
 
 import ctypes
@@ -62,6 +64,32 @@ kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.CloseHandle.restype = wt.BOOL
 kernel32.GetConsoleTitleW.argtypes = [wt.LPWSTR, wt.DWORD]
 kernel32.GetConsoleTitleW.restype = wt.DWORD
+
+# Global hotkey. RegisterHotKey with a NULL window posts WM_HOTKEY to the queue
+# of the THREAD that registered it, so registering and pumping messages must
+# happen on the same thread (see HotkeyListener).
+WM_QUIT = 0x0012
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000  # one WM_HOTKEY per press, not one per key-repeat tick
+HOTKEY_ID = 1
+ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.RegisterHotKey.restype = wt.BOOL
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wt.BOOL
+user32.GetMessageW.argtypes = [
+    ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT,
+]
+user32.GetMessageW.restype = ctypes.c_int
+user32.PostThreadMessageW.argtypes = [
+    wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM,
+]
+user32.PostThreadMessageW.restype = wt.BOOL
+kernel32.GetCurrentThreadId.restype = wt.DWORD
 
 # For reading another process's current working directory out of its PEB.
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
@@ -478,6 +506,64 @@ def find_targets():
     return targets
 
 
+class HotkeyListener:
+    """
+    Owns one system-wide hotkey on a private thread.
+
+    The hotkey works from any application, so Start/Stop no longer needs the
+    window to be focused (or even visible). The thread does nothing but block in
+    GetMessage, costing no CPU while idle; `on_press` is called on that thread,
+    so the callback must hand the work back to the Tk thread itself.
+    """
+
+    def __init__(self, mods, vk, label, on_press):
+        self.mods = mods
+        self.vk = vk
+        self.label = label          # human-readable, e.g. "Ctrl+Alt+S"
+        self.on_press = on_press
+        self.ok = False
+        self.error = 0
+        self._thread_id = 0
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        """Register and begin listening. Returns True if the hotkey is ours."""
+        self._thread.start()
+        self._ready.wait(2)
+        return self.ok
+
+    def why_failed(self):
+        if self.error == ERROR_HOTKEY_ALREADY_REGISTERED:
+            return "another app already owns it"
+        return f"error {self.error}" if self.error else "listener did not start"
+
+    def _run(self):
+        self._thread_id = kernel32.GetCurrentThreadId()
+        if not user32.RegisterHotKey(
+            None, HOTKEY_ID, self.mods | MOD_NOREPEAT, self.vk
+        ):
+            self.error = ctypes.get_last_error()
+            self._ready.set()
+            return
+        self.ok = True
+        self._ready.set()
+        msg = wt.MSG()
+        try:
+            # 0 means WM_QUIT (stop() posted it), -1 means the queue broke
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                    self.on_press()
+        finally:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+
+    def stop(self):
+        """Release the hotkey so it is not left held after we exit."""
+        if self.ok and self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            self._thread.join(1)
+
+
 # ---------------------------------------------------------------------------
 # GUI  —  modern dark theme
 # ---------------------------------------------------------------------------
@@ -569,6 +655,8 @@ class App:
         self.status.pack(side="left")
         self.sel_lbl = ttk.Label(action, text="0 selected", style="Sub.TLabel")
         self.sel_lbl.pack(side="right")
+        self.hotkey_lbl = ttk.Label(action, text="", style="Sub.TLabel")
+        self.hotkey_lbl.pack(side="right", padx=(0, 16))
 
         # ---- Body (fills the middle) ----
         body = ttk.Frame(root, style="TFrame")
@@ -623,8 +711,56 @@ class App:
 
         self.toggle_topmost()
         self.refresh()
+        self._init_hotkey()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(10, self._dark_titlebar)
+
+    def _init_hotkey(self):
+        """Claim the global Start/Stop hotkey, and say so either way."""
+        self.hotkey = HotkeyListener(
+            MOD_CONTROL | MOD_ALT, ord("S"), "Ctrl+Alt+S", self._on_hotkey
+        )
+        if self.hotkey.start():
+            self.hotkey_lbl.config(text=f"{self.hotkey.label}  start all / stop")
+            self.log_msg(f"Hotkey {self.hotkey.label} ready, works from any app.")
+        else:
+            self.hotkey_lbl.config(text=f"{self.hotkey.label}  unavailable")
+            self.log_msg(
+                f"⚠ Hotkey {self.hotkey.label} not registered "
+                f"({self.hotkey.why_failed()}). Use the button instead."
+            )
+
+    def _on_hotkey(self):
+        """Called on the listener thread, so bounce into the Tk thread."""
+        self.root.after(0, self._hotkey_toggle)
+
+    def _hotkey_toggle(self):
+        """
+        The hotkey is meant to work without coming back to the window, so
+        starting picks every real terminal itself rather than relying on what
+        happens to be selected. Sub-terminals are never included.
+        """
+        if self.running:
+            self.stop()
+            self.log_msg(f"{self.hotkey.label} pressed, stopped.")
+            return
+        n = self.select_all_main()
+        if not n:
+            self.log_msg(f"{self.hotkey.label} pressed, but no terminals found.")
+            return
+        self.log_msg(f"{self.hotkey.label} pressed, picked all {n} terminal(s).")
+        self.start()
+
+    def select_all_main(self):
+        """Rescan, then select every real terminal and no sub-terminal.
+        Returns how many are selected."""
+        self.refresh()
+        self.listbox.selection_clear(0, "end")
+        for i, t in enumerate(self.targets):
+            if not t["nested"]:
+                self.listbox.selection_set(i)
+        self._on_select()
+        return len(self.listbox.curselection())
 
     def _dark_titlebar(self):
         """Paint the native title bar dark to match the app (Win10 20H1+/Win11)."""
@@ -848,6 +984,7 @@ class App:
 
     def on_close(self):
         self.stop_evt.set()
+        self.hotkey.stop()
         self.root.destroy()
 
 
