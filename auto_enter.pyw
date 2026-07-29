@@ -361,23 +361,45 @@ def find_targets():
     Unified list of feedable terminals:
       * Windows Terminal tabs  (shell under WindowsTerminal.exe)  -> kind 'wt'
       * Classic console windows                                   -> kind 'classic'
-    Each item: {pid, label, kind}. `pid` is what send_enter_to_pid() needs.
+    Each item: {pid, label, kind, nested, root_pid}. `pid` is what
+    send_enter_to_pid() needs. `nested` marks a sub-terminal (a shell spawned by
+    a program running inside a tab, e.g. Claude Code's or Codex's own shells)
+    rather than a terminal the user opened.
     """
     procs = snapshot_processes()
     children = {}
     for cpid, (_n, parent) in procs.items():
         children.setdefault(parent, []).append(cpid)
 
-    def under_terminal(pid, maxdepth=8):
+    def tab_ancestry(pid, maxdepth=12):
+        """
+        Walk up from a shell pid looking for a Windows Terminal host.
+
+        Returns (found, hops, owner, root_pid):
+          found    - a terminal host was reached
+          hops     - real processes between the shell and the host, so 0 means
+                     the shell IS the tab and anything higher means it was
+                     spawned by something running inside that tab
+          owner    - exe that spawned a nested shell ('claude.exe', 'node.exe')
+          root_pid - pid of the top-level tab shell this descends from
+        """
         p = pid
+        owner = ""
+        hops = 0
         for _ in range(maxdepth):
-            _n, parent = procs.get(p, ("", 0))
+            name, parent = procs.get(p, ("", 0))
             if not parent or parent == p:
-                return False
-            if procs.get(parent, ("", 0))[0] in TERMINAL_HOSTS:
-                return True
+                return False, hops, owner, p
+            pname = procs.get(parent, ("", 0))[0]
+            if pname in TERMINAL_HOSTS:
+                return True, hops, owner, p
+            # conhost is the console host, not a process the user launched
+            if pname != "conhost.exe":
+                hops += 1
+                if not owner:
+                    owner = pname
             p = parent
-        return False
+        return False, hops, owner, p
 
     def deepest_child(pid):
         """pid of the deepest non-host descendant (the foreground program),
@@ -398,26 +420,42 @@ def find_targets():
     targets = []
     seen = set()
 
-    # --- Windows Terminal tabs ---
+    # --- Windows Terminal tabs (and the sub-shells running inside them) ---
     for pid, (name, _parent) in procs.items():
-        if name in SHELL_NAMES and under_terminal(pid):
-            title = _console_title(pid).strip()
-            fg_pid = deepest_child(pid)
-            fg_name = procs.get(fg_pid, ("", 0))[0]
-            fg = fg_name[:-4] if fg_name.endswith(".exe") else fg_name
-            cwd = short_cwd(get_process_cwd(fg_pid))
-            shell = name[:-4]
+        if name not in SHELL_NAMES:
+            continue
+        found, hops, owner, root_pid = tab_ancestry(pid)
+        if not found:
+            continue
+        nested = hops > 0
+        title = _console_title(pid).strip()
+        fg_pid = deepest_child(pid)
+        fg_name = procs.get(fg_pid, ("", 0))[0]
+        fg = fg_name[:-4] if fg_name.endswith(".exe") else fg_name
+        cwd = short_cwd(get_process_cwd(fg_pid))
+        shell = name[:-4]
+        if nested:
+            via = owner[:-4] if owner.endswith(".exe") else owner
+            parts = [f"└ sub {shell}"]
+            if via:
+                parts.append(f"via {via}")
+        else:
             parts = [f"WT {shell}"]
-            if cwd:
-                parts.append(cwd)
-            if title and title.lower() not in ("windows powershell", "command prompt"):
-                parts.append(f"'{title[:35]}'")
-            if fg and fg_pid != pid:
-                parts.append(f"[{fg}]")
-            targets.append({"pid": pid, "label": "  ".join(parts), "kind": "wt"})
-            seen.add(pid)
+        if cwd:
+            parts.append(cwd)
+        if title and title.lower() not in ("windows powershell", "command prompt"):
+            parts.append(f"'{title[:35]}'")
+        if fg and fg_pid != pid:
+            parts.append(f"[{fg}]")
+        targets.append({
+            "pid": pid, "label": "  ".join(parts), "kind": "wt",
+            "nested": nested, "root_pid": root_pid,
+        })
+        seen.add(pid)
 
     # --- Classic console windows ---
+    # A visible console window is always a real terminal, never a sub-shell:
+    # sub-shells run on a pseudoconsole and have no window of their own.
     for c in find_console_windows():
         if c["client_pid"] in seen:
             continue
@@ -427,12 +465,16 @@ def find_targets():
         if cwd:
             parts.append(cwd)
         parts.append(f"'{c['title'][:35]}'")
-        targets.append(
-            {"pid": c["client_pid"], "label": "  ".join(parts), "kind": "classic"}
-        )
+        targets.append({
+            "pid": c["client_pid"], "label": "  ".join(parts), "kind": "classic",
+            "nested": False, "root_pid": c["client_pid"],
+        })
         seen.add(c["client_pid"])
 
-    targets.sort(key=lambda t: (t["kind"] != "wt", t["pid"]))
+    # Real terminals first, then sub-shells grouped under the tab they belong to.
+    targets.sort(key=lambda t: (
+        t["nested"], t["kind"] != "wt", t["root_pid"], t["pid"]
+    ))
     return targets
 
 
@@ -467,8 +509,9 @@ class App:
         self.running = False
         self.worker = None
         self.stop_evt = threading.Event()
-        self.targets = []  # parallel to listbox rows: dicts {pid,label,kind}
-        self.active = []   # (pid, label) currently being fed by the worker
+        self.all_targets = []  # everything found, tabs and sub-shells
+        self.targets = []      # parallel to listbox rows (filtered view)
+        self.active = []       # (pid, label) currently being fed by the worker
 
         root.title("Terminal Auto-Enter")
         root.geometry("910x884")
@@ -534,6 +577,10 @@ class App:
         head = ttk.Frame(body, style="TFrame")
         head.pack(fill="x")
         ttk.Label(head, text="Terminals", style="Head.TLabel").pack(side="left")
+        self.subs_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(head, text="Show sub-terminals", variable=self.subs_var,
+                        style="Switch.TCheckbutton",
+                        command=self.refresh).pack(side="left", padx=(16, 0))
         self.found_lbl = ttk.Label(head, text="", style="Sub.TLabel")
         self.found_lbl.pack(side="right")
         ttk.Label(head, text="Ctrl / Shift-click to pick several",
@@ -681,19 +728,36 @@ class App:
 
     def refresh(self):
         prev = {self.targets[i]["pid"] for i in self.listbox.curselection()}
-        self.targets = find_targets()
+        self.all_targets = find_targets()
+        show_subs = self.subs_var.get()
+        self.targets = [t for t in self.all_targets
+                        if show_subs or not t["nested"]]
         self.listbox.delete(0, "end")
-        for t in self.targets:
+        for i, t in enumerate(self.targets):
             self.listbox.insert("end", f"pid {t['pid']:<7} {t['label']}")
+            if t["nested"]:
+                # dimmed so sub-shells never read as one of your terminals
+                self.listbox.itemconfig(i, foreground=MUTED)
         # re-select previously selected pids if still present
         for i, t in enumerate(self.targets):
             if t["pid"] in prev:
                 self.listbox.selection_set(i)
-        self.found_lbl.config(text=f"{len(self.targets)} found")
+        subs = sum(1 for t in self.all_targets if t["nested"])
+        real = len(self.all_targets) - subs
+        if subs and not show_subs:
+            self.found_lbl.config(text=f"{real} found · {subs} sub hidden")
+        elif subs:
+            self.found_lbl.config(text=f"{real} found · {subs} sub")
+        else:
+            self.found_lbl.config(text=f"{real} found")
         self._on_select()
-        wt = sum(1 for t in self.targets if t["kind"] == "wt")
-        cc = len(self.targets) - wt
-        self.log_msg(f"Found {len(self.targets)} terminal(s): {wt} WT tab(s), {cc} classic.")
+        wt = sum(1 for t in self.all_targets
+                 if t["kind"] == "wt" and not t["nested"])
+        cc = real - wt
+        extra = f", {subs} sub-terminal(s) skipped" if subs and not show_subs else ""
+        self.log_msg(
+            f"Found {real} terminal(s): {wt} WT tab(s), {cc} classic{extra}."
+        )
 
     def kill_selected(self):
         """Close the selected terminals: terminate each shell and everything

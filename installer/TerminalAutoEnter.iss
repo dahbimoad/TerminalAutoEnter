@@ -3,7 +3,7 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Dahbi Moad"
 #define MyAppURL "https://github.com/dahbimoad/TerminalAutoEnter"
 #define MyAppExeName "TerminalAutoEnter.exe"
