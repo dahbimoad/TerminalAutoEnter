@@ -3,7 +3,7 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "Dahbi Moad"
 #define MyAppURL "https://github.com/dahbimoad/TerminalAutoEnter"
 #define MyAppExeName "TerminalAutoEnter.exe"
@@ -29,6 +29,10 @@ OutputBaseFilename=TerminalAutoEnter-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
+; A running copy locks the exe and holds the global hotkey, so close it first,
+; otherwise the freshly installed copy starts up with no hotkey.
+CloseApplications=yes
+RestartApplications=no
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
