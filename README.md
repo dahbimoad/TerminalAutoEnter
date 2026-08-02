@@ -13,6 +13,9 @@ It injects the Enter keypress **directly into each terminal's input buffer**, so
 - **Works with Windows Terminal** (tabbed PowerShell / CMD) **and classic consoles.**
 - **Smart tab labels.** Each row shows the shell, the working folder, the tab title, and what is running inside (Claude shows as `[node]`) so you can tell sessions apart.
 - **Close terminals from the app.** Select any rows and hit **Kill selected** to close those terminals (and whatever is running inside them) without hunting for the right tab.
+- **Runs in the background.** Hide the window and its taskbar button while Auto-Enter keeps working from the Windows notification area.
+- **Starts with Windows.** Enable one checkbox to launch the app in the background whenever you sign in.
+- **One-click updates.** Press **Check for updates** and, if there is one, the app downloads and installs the new release for you after you approve it. No background updating, no admin prompt, no reinstall by hand.
 - **Simple.** One window: pick tabs, set an interval, Start. Always-on-top is there if you want it, off by default.
 
 ## How it works
@@ -47,6 +50,20 @@ pythonw auto_enter.pyw
 
 It now taps Enter only in those terminals. Click **Stop** any time. Opened or closed tabs? Click **Refresh** again.
 
+Click **Run in background** to hide the window completely from the taskbar. Click the app icon in the Windows notification area to reopen it, or right-click that icon and choose **Exit** to close the app completely. Auto-Enter continues running while the window is hidden.
+
+Enable **Start with Windows** to launch the app automatically when you sign in. Automatic launches start in the notification area without opening the main window. Disable the checkbox to remove the startup entry.
+
+### Updates
+
+Updates happen when you ask for them, never on their own. Press **Check for updates** in the top-right corner. If a newer release exists you get a window showing what changed, and nothing is downloaded or installed until you press **Update now**. Then the app fetches that release's installer, runs it silently over the top (per-user install, so no admin prompt), and starts the new build, back in the notification area if that is where it was.
+
+**Later** closes the window and changes nothing. Ticking **Skip this version** stops the automatic check mentioning that one release again; pressing the button yourself always shows it.
+
+Tick **check automatically** next to the version number if you want the app to look for a release once a day by itself. It is off by default, and turning it on only automates the *looking*: an update is still installed only after you press **Update now**. (The setting lives in `AutoUpdateCheck` under `HKEY_CURRENT_USER\Software\TerminalAutoEnter`.)
+
+A copy run from source or as the standalone exe cannot be replaced by the installer, so those get the download page instead.
+
 To close terminals you are done with, select them and click **Kill selected**. It asks for confirmation, then terminates each shell and everything running inside it, so anything unsaved in those terminals is lost.
 
 > Tip: the **working folder** shown in each row is usually the clearest way to tell two Claude sessions apart.
@@ -73,4 +90,6 @@ This bundles `auto_enter.pyw` into a standalone `dist\TerminalAutoEnter.exe` and
 
 ## License
 
-[MIT](LICENSE) © Dahbi Moad
+[MIT](LICENSE) © Moad Dahbi
+
+Built and published by [iSoutien](https://isoutien.com).

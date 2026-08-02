@@ -16,13 +16,25 @@ and stops again, so you never have to come back to the window.
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.request
+import webbrowser
+import winreg
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
+
+
+BACKGROUND_ARGUMENT = "--background"
+STARTUP_REGISTRY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_VALUE_NAME = "TerminalAutoEnter"
 
 
 def resource_path(*parts):
@@ -30,6 +42,270 @@ def resource_path(*parts):
     onefile build (which unpacks data into sys._MEIPASS)."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, *parts)
+
+
+def startup_command():
+    """Command Windows should run at sign-in for this copy of the app."""
+    if getattr(sys, "frozen", False):
+        parts = [os.path.abspath(sys.executable), BACKGROUND_ARGUMENT]
+    else:
+        interpreter = sys.executable
+        if os.path.basename(interpreter).lower() == "python.exe":
+            pythonw = os.path.join(os.path.dirname(interpreter), "pythonw.exe")
+            if os.path.exists(pythonw):
+                interpreter = pythonw
+        parts = [interpreter, os.path.abspath(__file__), BACKGROUND_ARGUMENT]
+    return subprocess.list2cmdline(parts)
+
+
+def startup_is_enabled():
+    """Return whether this app has a per-user Windows sign-in entry."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REGISTRY_KEY) as key:
+            registered_command, _kind = winreg.QueryValueEx(key, STARTUP_VALUE_NAME)
+            return bool(registered_command)
+    except OSError:
+        return False
+
+
+def set_startup_enabled(enabled):
+    """Add or remove this app from the current user's Windows sign-in apps."""
+    if enabled:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, STARTUP_REGISTRY_KEY, access=winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(
+                key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, startup_command()
+            )
+        return
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            STARTUP_REGISTRY_KEY,
+            access=winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, STARTUP_VALUE_NAME)
+    except FileNotFoundError:
+        return
+
+
+# ---------------------------------------------------------------------------
+# Updates
+#
+# The app ships as a per-user Inno Setup install, so upgrading is just the next
+# setup .exe run silently over the top: same AppId, same folder, no UAC prompt.
+# GitHub Releases is the feed and the release asset is that installer, so there
+# is no server to run. Everything here is deliberately UI-free and failure
+# tolerant: a check that cannot reach GitHub must never disturb the app.
+# ---------------------------------------------------------------------------
+APP_VERSION = "1.6.0"  # keep in step with MyAppVersion in the Inno script
+UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
+UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+SETTINGS_REGISTRY_KEY = r"Software\TerminalAutoEnter"
+SKIPPED_VERSION_VALUE = "SkipVersion"
+LAST_CHECK_VALUE = "LastUpdateCheck"
+AUTO_CHECK_VALUE = "AutoUpdateCheck"
+# Inno records a per-user install under "{AppId}_is1".
+INNO_UNINSTALL_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    r"\{B8E7B2A1-6C4D-4E9A-9F3B-2D1A7C5E8F04}_is1"
+)
+UPDATE_CHECK_EVERY = 24 * 3600   # seconds between automatic checks
+UPDATE_CHECK_DELAY = 4000        # ms after launch, so startup stays snappy
+UPDATE_TIMEOUT = 15
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+class UpdateCancelled(Exception):
+    """The user pressed Cancel while the installer was downloading."""
+
+
+def parse_version(text):
+    """"v1.6.0" -> (1, 6, 0). Anything unparsable becomes 0 rather than raising,
+    so one odd tag on GitHub can never break the check."""
+    cleaned = (text or "").strip().lstrip("vV").split("+")[0].split("-")[0]
+    numbers = []
+    for chunk in cleaned.split(".")[:4]:
+        digits = "".join(c for c in chunk if c.isdigit())
+        numbers.append(int(digits) if digits else 0)
+    while len(numbers) < 3:
+        numbers.append(0)
+    return tuple(numbers)
+
+
+def is_newer(candidate, current):
+    """Whether candidate is a later version than current."""
+    return parse_version(candidate) > parse_version(current)
+
+
+def setting_read(name, default=None):
+    """Read one of our own HKCU settings."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SETTINGS_REGISTRY_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, name)
+            return value
+    except OSError:
+        return default
+
+
+def setting_write(name, value):
+    """Store one of our own HKCU settings. Best effort: a locked-down profile
+    that refuses the write just means the setting does not stick."""
+    kind = winreg.REG_DWORD if isinstance(value, int) else winreg.REG_SZ
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, SETTINGS_REGISTRY_KEY,
+            access=winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, name, 0, kind, value)
+    except OSError:
+        pass
+
+
+def auto_check_enabled():
+    """Off unless the user turned it on. Checking for updates is a thing the app
+    does on the user's say-so, not something it decides to do behind their back,
+    so the daily check is opt-in and installing is always a separate yes."""
+    try:
+        return int(setting_read(AUTO_CHECK_VALUE, 0) or 0) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def auto_check_due(now=None):
+    """True when the daily automatic check has come round again."""
+    if not auto_check_enabled():
+        return False
+    try:
+        last = int(setting_read(LAST_CHECK_VALUE, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    now = time.time() if now is None else now
+    # A clock that moved backwards must not park the check forever.
+    return not (0 < last <= now < last + UPDATE_CHECK_EVERY)
+
+
+def installed_by_setup():
+    """Whether this copy came from the installer, and can therefore be upgraded
+    in place by a silent setup run. A portable exe or a source checkout gets the
+    download page instead, because there is nothing for setup to replace."""
+    if not getattr(sys, "frozen", False):
+        return False
+    views = (
+        (winreg.HKEY_CURRENT_USER, 0),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+    )
+    for root_key, view in views:
+        try:
+            with winreg.OpenKey(root_key, INNO_UNINSTALL_KEY,
+                                access=winreg.KEY_READ | view):
+                return True
+        except OSError:
+            continue
+    # Registry entry missing (a repaired or copied profile): the uninstaller
+    # sitting next to the exe is the same evidence.
+    folder = os.path.dirname(os.path.abspath(sys.executable))
+    try:
+        return any(name.lower().startswith("unins") and name.lower().endswith(".exe")
+                   for name in os.listdir(folder))
+    except OSError:
+        return False
+
+
+def pick_installer_asset(assets):
+    """The setup .exe attached to a release, ignoring notes and checksums."""
+    for asset in assets:
+        name = (asset.get("name") or "").lower()
+        if name.startswith("terminalautoenter-setup") and name.endswith(".exe"):
+            return asset
+    for asset in assets:
+        if (asset.get("name") or "").lower().endswith(".exe"):
+            return asset
+    return None
+
+
+def release_info(payload):
+    """Reduce a GitHub release payload to the few fields the updater uses."""
+    tag = (payload.get("tag_name") or payload.get("name") or "").strip()
+    asset = pick_installer_asset(payload.get("assets") or []) or {}
+    return {
+        "version": tag.lstrip("vV"),
+        "notes": (payload.get("body") or "").strip(),
+        "page_url": payload.get("html_url") or RELEASES_PAGE_URL,
+        "asset_url": asset.get("browser_download_url"),
+        "asset_name": asset.get("name"),
+        "asset_size": asset.get("size") or 0,
+    }
+
+
+def _request(url):
+    return urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"TerminalAutoEnter/{APP_VERSION}",
+    })
+
+
+def fetch_latest_release(timeout=UPDATE_TIMEOUT):
+    """Newest published release from GitHub. Drafts and pre-releases are not
+    returned by this endpoint, so only real releases ever reach a user."""
+    with urllib.request.urlopen(_request(UPDATE_API_URL), timeout=timeout) as response:
+        return release_info(json.load(response))
+
+
+def download_installer(url, destination, on_progress=None, cancel=None,
+                       timeout=UPDATE_TIMEOUT):
+    """Stream the setup exe to destination, reporting (done, total) bytes."""
+    with urllib.request.urlopen(_request(url), timeout=timeout) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        with open(destination, "wb") as out:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise UpdateCancelled()
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if on_progress is not None:
+                    on_progress(done, total)
+    if total and done != total:
+        raise OSError(f"download stopped at {done} of {total} bytes")
+    return destination
+
+
+def installer_arguments(relaunch_hidden=False):
+    """Silent-upgrade switches. /SILENT still shows setup's own progress window,
+    which is the honest thing to show while the app is being replaced, and
+    /RELAUNCH is read by the installer script to start the new build."""
+    args = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS",
+            "/RELAUNCH=1"]
+    if relaunch_hidden:
+        args.append("/BACKGROUND=1")
+    return args
+
+
+def run_installer(path, relaunch_hidden=False):
+    """Hand over to setup, detached, so it outlives the process it replaces."""
+    return subprocess.Popen(
+        [path] + installer_arguments(relaunch_hidden),
+        close_fds=True,
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+    )
+
+
+def describe_error(error):
+    """Short, human reason a check or download failed."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f"GitHub returned {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        return f"no connection ({error.reason})"
+    return str(error) or error.__class__.__name__
+
 
 # ---------------------------------------------------------------------------
 # Win32 plumbing
@@ -126,6 +402,129 @@ user32.PostThreadMessageW.argtypes = [
 user32.PostThreadMessageW.restype = wt.BOOL
 kernel32.GetCurrentThreadId.restype = wt.DWORD
 
+# Notification-area icon. It owns a small hidden native window on a
+# private thread, so the Tk window can be fully withdrawn from the taskbar.
+WM_CLOSE = 0x0010
+WM_DESTROY = 0x0002
+WM_NULL = 0x0000
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONUP = 0x0205
+WM_TRAYICON = 0x8001
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
+NIM_ADD = 0x00000000
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+MF_STRING = 0x00000000
+MF_SEPARATOR = 0x00000800
+TPM_RIGHTBUTTON = 0x0002
+TPM_RETURNCMD = 0x0100
+TRAY_OPEN_ID = 1001
+TRAY_EXIT_ID = 1002
+
+WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
+)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wt.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wt.HINSTANCE),
+        ("hIcon", wt.HICON),
+        ("hCursor", wt.HANDLE),
+        ("hbrBackground", wt.HBRUSH),
+        ("lpszMenuName", wt.LPCWSTR),
+        ("lpszClassName", wt.LPCWSTR),
+    ]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wt.DWORD),
+        ("Data2", wt.WORD),
+        ("Data3", wt.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("hWnd", wt.HWND),
+        ("uID", wt.UINT),
+        ("uFlags", wt.UINT),
+        ("uCallbackMessage", wt.UINT),
+        ("hIcon", wt.HICON),
+        ("szTip", wt.WCHAR * 128),
+        ("dwState", wt.DWORD),
+        ("dwStateMask", wt.DWORD),
+        ("szInfo", wt.WCHAR * 256),
+        ("uTimeoutOrVersion", wt.UINT),
+        ("szInfoTitle", wt.WCHAR * 64),
+        ("dwInfoFlags", wt.DWORD),
+        ("guidItem", GUID),
+        ("hBalloonIcon", wt.HICON),
+    ]
+
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.Shell_NotifyIconW.argtypes = [
+    wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)
+]
+shell32.Shell_NotifyIconW.restype = wt.BOOL
+kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wt.HMODULE
+user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+user32.RegisterClassW.restype = wt.ATOM
+user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+user32.UnregisterClassW.restype = wt.BOOL
+user32.CreateWindowExW.argtypes = [
+    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wt.HWND, wt.HMENU, wt.HINSTANCE, ctypes.c_void_p,
+]
+user32.CreateWindowExW.restype = wt.HWND
+user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyWindow.restype = wt.BOOL
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostMessageW.restype = wt.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+user32.TranslateMessage.restype = wt.BOOL
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+user32.DispatchMessageW.restype = ctypes.c_ssize_t
+user32.LoadImageW.argtypes = [
+    wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT
+]
+user32.LoadImageW.restype = wt.HANDLE
+user32.DestroyIcon.argtypes = [wt.HICON]
+user32.DestroyIcon.restype = wt.BOOL
+user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wt.UINT
+user32.CreatePopupMenu.restype = wt.HMENU
+user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.AppendMenuW.restype = wt.BOOL
+user32.DestroyMenu.argtypes = [wt.HMENU]
+user32.DestroyMenu.restype = wt.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.GetCursorPos.restype = wt.BOOL
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.TrackPopupMenu.argtypes = [
+    wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wt.HWND, ctypes.c_void_p,
+]
+user32.TrackPopupMenu.restype = wt.UINT
+
 # Notification window. WS_EX_NOACTIVATE is what keeps the toast from stealing
 # focus, which matters more here than anywhere else: not interrupting you is the
 # whole point of this app. SPI_GETWORKAREA keeps it clear of the taskbar.
@@ -178,6 +577,22 @@ def make_unfocusable(hwnd):
     """Stop a window from ever taking focus, or showing in the taskbar."""
     ex = _get_long(hwnd, GWL_EXSTYLE)
     _set_long(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+
+
+def dark_titlebar(win):
+    """Paint a window's native title bar dark to match the app (Win10 20H1+)."""
+    try:
+        hwnd = frame_hwnd(win) or win.winfo_id()
+        dwm = ctypes.WinDLL("dwmapi")
+        value = ctypes.c_int(1)
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); 19 = older.
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
+                                         ctypes.sizeof(value)) == 0:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def round_window(hwnd, w, h, radius):
@@ -755,6 +1170,185 @@ class HotkeyListener:
             self._thread.join(1)
 
 
+class TrayIcon:
+    """Native notification-area icon used while the Tk window is hidden."""
+
+    def __init__(self, icon_path, on_open, on_exit):
+        self.icon_path = icon_path
+        self.on_open = on_open
+        self.on_exit = on_exit
+        self.ok = False
+        self.error = 0
+        self.failure = ""
+        self._added = False
+        self._class_registered = False
+        self._hwnd = None
+        self._hicon = None
+        self._notify_data = None
+        self._thread = None
+        self._window_proc = None
+        self._ready = threading.Event()
+        self._class_name = f"TerminalAutoEnterTray_{os.getpid()}_{id(self)}"
+        self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+
+    def start(self):
+        """Create the icon, returning False when Windows rejects it."""
+        if self.ok:
+            return True
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self.error = 0
+        self.failure = ""
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(2)
+        return self.ok
+
+    def why_failed(self):
+        return self.failure or "icon did not start"
+
+    def _record_failure(self, action):
+        self.error = ctypes.get_last_error()
+        suffix = f" (Windows error {self.error})" if self.error > 0 else ""
+        self.failure = action + suffix
+
+    def stop(self):
+        """Remove the icon and stop its native message thread."""
+        if self._hwnd:
+            user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+        if self._thread is not None:
+            self._thread.join(1)
+
+    def _run(self):
+        instance = kernel32.GetModuleHandleW(None)
+        self._window_proc = WNDPROC(self._wnd_proc)
+        window_class = WNDCLASSW(
+            0, self._window_proc, 0, 0, instance,
+            None, None, None, None, self._class_name,
+        )
+        try:
+            if not user32.RegisterClassW(ctypes.byref(window_class)):
+                self._record_failure("could not register the tray window")
+                return
+            self._class_registered = True
+            self._hwnd = user32.CreateWindowExW(
+                0, self._class_name, self._class_name, 0,
+                0, 0, 0, 0, None, None, instance, None,
+            )
+            if not self._hwnd:
+                self._record_failure("could not create the tray window")
+                return
+            if not self._load_icon():
+                self._record_failure("could not load the app icon")
+                return
+            if not self._add_icon():
+                self.failure = "Windows rejected the notification-area icon"
+                return
+            self.ok = True
+            self._ready.set()
+            self._pump_messages()
+        finally:
+            self.ok = False
+            self._ready.set()
+            self._cleanup(instance)
+
+    def _load_icon(self):
+        self._hicon = user32.LoadImageW(
+            None, self.icon_path, IMAGE_ICON, 0, 0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        )
+        if not self._hicon:
+            return False
+        self._notify_data = NOTIFYICONDATAW()
+        self._notify_data.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        self._notify_data.hWnd = self._hwnd
+        self._notify_data.uID = 1
+        self._notify_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self._notify_data.uCallbackMessage = WM_TRAYICON
+        self._notify_data.hIcon = self._hicon
+        self._notify_data.szTip = "Terminal Auto-Enter"
+        return True
+
+    def _add_icon(self):
+        self._added = bool(
+            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._notify_data))
+        )
+        return self._added
+
+    def _remove_icon(self):
+        if self._added and self._notify_data is not None:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._notify_data))
+            self._added = False
+
+    def _pump_messages(self):
+        message = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(message))
+            user32.DispatchMessageW(ctypes.byref(message))
+
+    def _wnd_proc(self, hwnd, message, wparam, lparam):
+        if message == self._taskbar_created:
+            self._added = False
+            self._add_icon()
+            return 0
+        if message == WM_TRAYICON:
+            self._on_tray_event(int(lparam) & 0xFFFF)
+            return 0
+        if message == WM_CLOSE:
+            self._remove_icon()
+            user32.DestroyWindow(hwnd)
+            return 0
+        if message == WM_DESTROY:
+            self._hwnd = None
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _on_tray_event(self, notification):
+        if notification == WM_LBUTTONUP:
+            self.on_open()
+        elif notification == WM_RBUTTONUP:
+            self._show_menu()
+
+    def _show_menu(self):
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        command = 0
+        try:
+            user32.AppendMenuW(menu, MF_STRING, TRAY_OPEN_ID,
+                               "Open Terminal Auto-Enter")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, TRAY_EXIT_ID, "Exit")
+            point = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            user32.SetForegroundWindow(self._hwnd)
+            command = user32.TrackPopupMenu(
+                menu, TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                point.x, point.y, 0, self._hwnd, None,
+            )
+            user32.PostMessageW(self._hwnd, WM_NULL, 0, 0)
+        finally:
+            user32.DestroyMenu(menu)
+        if command == TRAY_OPEN_ID:
+            self.on_open()
+        elif command == TRAY_EXIT_ID:
+            self.on_exit()
+
+    def _cleanup(self, instance):
+        self._remove_icon()
+        if self._hwnd:
+            user32.DestroyWindow(self._hwnd)
+            self._hwnd = None
+        if self._hicon:
+            user32.DestroyIcon(self._hicon)
+            self._hicon = None
+        if self._class_registered:
+            user32.UnregisterClassW(self._class_name, instance)
+            self._class_registered = False
+
+
 # ---------------------------------------------------------------------------
 # GUI  —  modern dark theme
 # ---------------------------------------------------------------------------
@@ -1083,9 +1677,267 @@ class Toast:
         self._jobs.clear()
 
 
+class UpdateDialog:
+    """"A new version is out, want it?" in one window.
+
+    It owns the whole update, question then download then handover, because the
+    user should not have to find a second window to see how it is going. The
+    download runs on a worker thread and every widget touch is bounced back to
+    the Tk thread through root.after.
+    """
+
+    WIDTH = 460
+    NOTES_LINES = 9      # release notes box, at most
+    MIN_NOTES_LINES = 4  # and at least
+
+    def __init__(self, app, release):
+        self.app = app
+        self.release = release
+        self.cancel_evt = threading.Event()
+        self.downloading = False
+        self.can_install = installed_by_setup() and bool(release["asset_url"])
+
+        root = app.root
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.title("Update available")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        try:
+            self.win.iconbitmap(resource_path("assets", "icon.ico"))
+        except Exception:
+            pass
+        # transient() ties the dialog to the main window, which also hides it
+        # whenever that window is hidden. In the tray the app has no window to
+        # tie to, and the update prompt still has to be visible.
+        if root.state() != "withdrawn":
+            self.win.transient(root)
+        self.win.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.win.bind("<Escape>", lambda _e: self.dismiss())
+
+        self._build()
+        self.win.update_idletasks()
+        self._centre_on_app()
+        dark_titlebar(self.win)   # before the window is mapped, so no repaint
+        self.win.deiconify()
+        self.win.lift()
+        self.win.grab_set()
+        self.win.focus_force()
+
+    # -- layout ---------------------------------------------------------------
+    def _build(self):
+        pad = px(22)
+        body = ttk.Frame(self.win, style="TFrame")
+        body.pack(fill="both", expand=True, padx=pad, pady=pad)
+        body.configure(width=px(self.WIDTH))
+
+        ttk.Label(body, text="Update available", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            body,
+            text=(f"Terminal Auto-Enter {self.release['version']} is out. "
+                  f"You have {APP_VERSION}."),
+            style="Sub.TLabel",
+        ).pack(anchor="w", pady=(px(4), px(0)))
+
+        notes = self.release["notes"] or "No release notes were published."
+        frame = tk.Frame(body, bg=PANEL, highlightbackground=BORDER,
+                         highlightthickness=1, bd=0)
+        frame.pack(fill="both", expand=True, pady=(px(14), px(0)))
+        # Short notes get a short box: an empty half-window of grey reads as
+        # something failing to load.
+        lines = max(self.MIN_NOTES_LINES,
+                    min(self.NOTES_LINES, notes.count("\n") + 2))
+        text = tk.Text(frame, height=lines, width=px(self.WIDTH) // px(8),
+                       wrap="word", bg=PANEL, fg=MUTED, font=FONT_MONO, bd=0,
+                       highlightthickness=0, relief="flat",
+                       padx=px(10), pady=px(8))
+        text.insert("1.0", notes)
+        text.config(state="disabled")
+        text.pack(side="left", fill="both", expand=True)
+        bar = ttk.Scrollbar(frame, style="Vertical.TScrollbar", command=text.yview)
+        bar.pack(side="right", fill="y")
+        text.config(yscrollcommand=bar.set)
+
+        # Progress and status live in their own strip above the buttons, packed
+        # empty now so that showing them later cannot reshuffle the row order.
+        strip = ttk.Frame(body, style="TFrame")
+        strip.pack(fill="x")
+        self.progress = ttk.Progressbar(strip, style="Update.Horizontal.TProgressbar",
+                                        mode="determinate", maximum=1000)
+        self.status = ttk.Label(strip, text="", style="Sub.TLabel",
+                                wraplength=px(self.WIDTH))
+
+        if not self.can_install:
+            self.status.pack(anchor="w", pady=(px(12), px(0)))
+            self.status.config(
+                text="This copy was not installed by the setup program, "
+                     "so the download page opens instead."
+            )
+
+        row = ttk.Frame(body, style="TFrame")
+        row.pack(fill="x", pady=(px(16), px(0)))
+        self.skip_var = tk.BooleanVar(value=False)
+        self.skip_box = ttk.Checkbutton(row, text="Skip this version",
+                                        variable=self.skip_var,
+                                        style="Switch.TCheckbutton")
+        self.skip_box.pack(side="left")
+
+        label = "↓  Update now" if self.can_install else "→  Open download page"
+        self.go_btn = ttk.Button(row, text=label, style="Accent.TButton",
+                                 command=self.start)
+        self.go_btn.pack(side="right")
+        self.later_btn = ttk.Button(row, text="Later", style="Ghost.TButton",
+                                    command=self.dismiss)
+        self.later_btn.pack(side="right", padx=(px(0), px(10)))
+
+    def _centre_on_app(self):
+        root = self.app.root
+        w, h = self.win.winfo_width(), self.win.winfo_height()
+        if root.state() == "withdrawn":
+            wl, wt, wr, wb = work_area()
+            x, y = (wl + wr - w) // 2, (wt + wb - h) // 2
+        else:
+            x = root.winfo_rootx() + (root.winfo_width() - w) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - h) // 3
+        self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    # -- actions --------------------------------------------------------------
+    def start(self):
+        if self.downloading:
+            return
+        if not self.can_install:
+            webbrowser.open(self.release["page_url"])
+            self.app.log_msg("Opened the download page for "
+                             f"v{self.release['version']}.")
+            self.close()
+            return
+
+        self.downloading = True
+        self.cancel_evt.clear()   # a cancelled first try must not kill the retry
+        self.skip_var.set(False)
+        self.skip_box.state(["disabled"])
+        self.go_btn.state(["disabled"])
+        self.later_btn.config(text="Cancel", command=self.cancel)
+        self.progress.pack(fill="x", pady=(px(16), px(6)))
+        self.status.pack(anchor="w")
+        self._say("Downloading the installer...")
+        threading.Thread(target=self._download, daemon=True).start()
+
+    def cancel(self):
+        if not self.downloading:
+            self.dismiss()
+            return
+        self.cancel_evt.set()
+        self.later_btn.state(["disabled"])
+        self._say("Cancelling...")
+
+    def dismiss(self):
+        """Closed without updating. A ticked box means do not ask about this
+        version again, and only about this one."""
+        if self.downloading:
+            self.cancel()
+            return
+        if self.skip_var.get():
+            setting_write(SKIPPED_VERSION_VALUE, self.release["version"])
+            self.app.log_msg(f"Skipping v{self.release['version']}.")
+        self.close()
+
+    def close(self):
+        self.app.update_dialog = None
+        try:
+            self.win.grab_release()
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    # -- worker ---------------------------------------------------------------
+    def _download(self):
+        target = os.path.join(
+            tempfile.gettempdir(),
+            self.release["asset_name"]
+            or f"TerminalAutoEnter-Setup-{self.release['version']}.exe",
+        )
+        try:
+            download_installer(self.release["asset_url"], target,
+                               on_progress=self._progress, cancel=self.cancel_evt)
+        except UpdateCancelled:
+            self._post(self._cancelled, target)
+            return
+        except Exception as error:                     # network, disk, anything
+            self._post(self._failed, error)
+            return
+        self._post(self._ready, target)
+
+    def _progress(self, done, total):
+        share = done / total if total else 0
+        megabytes = f"{done / 1048576:.1f} MB"
+        if total:
+            text = f"Downloading... {megabytes} of {total / 1048576:.1f} MB"
+        else:
+            text = f"Downloading... {megabytes}"
+        self._post(self._show_progress, share, text)
+
+    def _post(self, fn, *args):
+        """Run fn on the Tk thread, unless the window is already gone."""
+        try:
+            self.win.after(0, fn, *args)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _show_progress(self, share, text):
+        if not self._alive():
+            return
+        self.progress["value"] = int(share * 1000)
+        self._say(text)
+
+    def _cancelled(self, target):
+        _discard(target)
+        if not self._alive():
+            return
+        self.downloading = False
+        self.app.log_msg("Update cancelled.")
+        self.close()
+
+    def _failed(self, error):
+        if not self._alive():
+            return
+        self.downloading = False
+        reason = describe_error(error)
+        self.app.log_msg(f"⚠ Update download failed: {reason}.")
+        self.progress.pack_forget()
+        self._say(f"Download failed: {reason}. You can retry, or use the page.")
+        self.skip_box.state(["!disabled"])
+        self.go_btn.state(["!disabled"])
+        self.later_btn.config(text="Later", command=self.dismiss)
+        self.later_btn.state(["!disabled"])
+
+    def _ready(self, target):
+        if not self._alive():
+            _discard(target)
+            return
+        self.progress["value"] = 1000
+        self._say("Starting the installer. The app will close and come back.")
+        self.win.update_idletasks()
+        self.app.install_update(self.release, target)
+
+    def _say(self, text):
+        self.status.config(text=text)
+
+    def _alive(self):
+        return bool(self.win.winfo_exists()) and not self.app.closing
+
+
+def _discard(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 class App:
-    def __init__(self, root):
+    def __init__(self, root, start_hidden=False):
         self.root = root
+        self.closing = False
         self.running = False
         self.worker = None
         self.stop_evt = threading.Event()
@@ -1095,6 +1947,13 @@ class App:
         self.checked = set()   # pids ticked for feeding, the real selection
         self.active = []       # (pid, label) currently being fed by the worker
         self.interval_used = 0.0
+        self.update_dialog = None
+        self.update_busy = False
+        self.tray = TrayIcon(
+            resource_path("assets", "icon.ico"),
+            self._on_tray_open,
+            self._on_tray_exit,
+        )
 
         global SCALE
         SCALE = max(1.0, root.winfo_fpixels("1i") / 96.0)
@@ -1103,6 +1962,8 @@ class App:
         self.toast = Toast(root)
 
         root.title("Terminal Auto-Enter")
+        if start_hidden:
+            root.withdraw()
         # Fit the work area: at 125% the old fixed 884 was taller than the
         # screen, which pushed the Activity log off the bottom edge.
         wl, wt, wr, wb = work_area()
@@ -1133,6 +1994,22 @@ class App:
         ttk.Label(titlebox,
                   text="Auto-press Enter in your terminals, zero interruption",
                   style="Sub.TLabel").pack(anchor="w", pady=(px(1), px(0)))
+
+        updates = ttk.Frame(header, style="TFrame")
+        updates.pack(side="right")
+        self.update_btn = ttk.Button(
+            updates, text="↑  Check for updates", style="Ghost.TButton",
+            command=lambda: self.check_for_updates(manual=True),
+        )
+        self.update_btn.pack(anchor="e")
+        under = ttk.Frame(updates, style="TFrame")
+        under.pack(anchor="e", pady=(px(5), px(0)))
+        ttk.Label(under, text=f"v{APP_VERSION}", style="Sub.TLabel").pack(side="left")
+        self.autocheck_var = tk.BooleanVar(value=auto_check_enabled())
+        ttk.Checkbutton(under, text="check automatically",
+                        variable=self.autocheck_var, style="Switch.TCheckbutton",
+                        command=self.toggle_auto_check).pack(side="left",
+                                                             padx=(px(12), px(0)))
 
         tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
 
@@ -1235,15 +2112,31 @@ class App:
         ttk.Checkbutton(ctl, text="Always on top", variable=self.topmost_var,
                         style="Switch.TCheckbutton",
                         command=self.toggle_topmost).pack(side="right")
+        self.startup_var = tk.BooleanVar(value=startup_is_enabled())
+        ttk.Checkbutton(ctl, text="Start with Windows",
+                        variable=self.startup_var,
+                        style="Switch.TCheckbutton",
+                        command=self.toggle_startup).pack(
+                            side="right", padx=(px(0), px(14))
+                        )
+        self.background_btn = ttk.Button(
+            ctl, text="▾  Run in background", style="Ghost.TButton",
+            command=self.run_in_background,
+        )
+        self.background_btn.pack(side="right", padx=(px(0), px(14)))
 
         self.toggle_topmost()
         self.refresh()
         self._init_hotkey()
+        self._init_updates()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(10, self._dark_titlebar)
         # get the notification card on screen while we still hold focus, so no
         # later notification ever has to take it
-        root.after(20, self.toast.prepare)
+        if start_hidden:
+            root.after(20, self.run_in_background)
+        else:
+            root.after(20, self.toast.prepare)
 
     def _init_hotkey(self):
         """Claim the global Start/Stop hotkey, and say so either way."""
@@ -1259,6 +2152,98 @@ class App:
                 f"⚠ Hotkey {self.hotkey.label} not registered "
                 f"({self.hotkey.why_failed()}). Use the button instead."
             )
+
+    # -- updates --------------------------------------------------------------
+    def _init_updates(self):
+        """Nothing happens at launch unless the user asked for the daily check."""
+        if auto_check_due():
+            self.root.after(UPDATE_CHECK_DELAY,
+                            lambda: self.check_for_updates(manual=False))
+
+    def toggle_auto_check(self):
+        """Opt in or out of the once-a-day check. Either way, an update is only
+        ever installed after the user presses Update now."""
+        on = self.autocheck_var.get()
+        setting_write(AUTO_CHECK_VALUE, 1 if on else 0)
+        if on:
+            self.log_msg("Update checks: automatic, once a day. Installing still asks.")
+        else:
+            self.log_msg("Update checks: only when you press Check for updates.")
+
+    def check_for_updates(self, manual=False):
+        """Ask GitHub, off the Tk thread. A manual check says something either
+        way; an automatic one only speaks up when there is news."""
+        if self.update_busy or self.update_dialog is not None:
+            return
+        self.update_busy = True
+        if manual:
+            self.update_btn.config(text="Checking...", state="disabled")
+        threading.Thread(target=self._update_worker, args=(manual,),
+                         daemon=True).start()
+
+    def _update_worker(self, manual):
+        try:
+            release, error = fetch_latest_release(), None
+        except Exception as exc:
+            release, error = None, exc
+        self.root.after(0, self._update_checked, manual, release, error)
+
+    def _update_checked(self, manual, release, error):
+        if self.closing:
+            return
+        self.update_busy = False
+        self.update_btn.config(text="↑  Check for updates", state="normal")
+        setting_write(LAST_CHECK_VALUE, str(int(time.time())))
+
+        if error is not None:
+            reason = describe_error(error)
+            self.log_msg(f"⚠ Update check failed: {reason}.")
+            if manual:
+                messagebox.showwarning(
+                    "Check for updates",
+                    f"Could not reach GitHub: {reason}.\n\n"
+                    "Check your connection and try again.",
+                    parent=self.root,
+                )
+            return
+
+        version = release["version"]
+        if not version or not is_newer(version, APP_VERSION):
+            self.log_msg(f"No update: v{APP_VERSION} is the latest release.")
+            if manual:
+                self.toast.show("Up to date",
+                                f"v{APP_VERSION} is the latest release.",
+                                accent=BLUE)
+            return
+
+        # A skipped version stays skipped until the user asks, or a later one
+        # ships. Pressing the button is asking, so it overrides the skip.
+        if not manual and setting_read(SKIPPED_VERSION_VALUE) == version:
+            self.log_msg(f"Update v{version} is available (skipped).")
+            return
+
+        self.log_msg(f"Update available: v{version}.")
+        self.update_dialog = UpdateDialog(self, release)
+
+    def install_update(self, release, installer_path):
+        """Hand over to the downloaded installer and get out of its way: it
+        cannot replace this exe while the exe is still running."""
+        hidden = self.root.state() == "withdrawn"
+        try:
+            run_installer(installer_path, relaunch_hidden=hidden)
+        except OSError as error:
+            self.update_dialog = None
+            self.log_msg(f"⚠ Could not start the installer: {error}.")
+            messagebox.showerror(
+                "Update",
+                f"The installer could not be started ({error}).\n\n"
+                f"You can install it by hand from:\n{installer_path}",
+                parent=self.root,
+            )
+            return
+        setting_write(SKIPPED_VERSION_VALUE, "")
+        self.log_msg(f"Installing v{release['version']}, the app will restart.")
+        self.on_close()
 
     def _on_hotkey(self):
         """Called on the listener thread, so bounce into the Tk thread."""
@@ -1400,22 +2385,13 @@ class App:
     def _dark_titlebar(self):
         """Paint the native title bar dark to match the app (Win10 20H1+/Win11)."""
         try:
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            if not hwnd:
-                hwnd = self.root.winfo_id()
-            dwm = ctypes.WinDLL("dwmapi")
-            value = ctypes.c_int(1)
-            # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); 19 = older.
-            for attr in (20, 19):
-                hr = dwm.DwmSetWindowAttribute(
-                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
-                )
-                if hr == 0:
-                    break
+            was_visible = self.root.state() != "withdrawn"
+            dark_titlebar(self.root)
             # force the frame to repaint with the new attribute
             self.root.withdraw()
-            self.root.deiconify()
-            self.toggle_topmost()
+            if was_visible:
+                self.root.deiconify()
+                self.toggle_topmost()
         except Exception:
             pass
 
@@ -1497,6 +2473,12 @@ class App:
             ]}),
         ])
 
+        # Download progress in the update dialog: a flat green line, no relief,
+        # so it reads as the same accent as the Start button.
+        style.configure("Update.Horizontal.TProgressbar", troughcolor=PANEL,
+                        background=GREEN, bordercolor=BORDER, lightcolor=GREEN,
+                        darkcolor=GREEN, borderwidth=1, thickness=px(6))
+
         style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=BG,
                         bordercolor=BG, arrowcolor=MUTED, relief="flat",
                         arrowsize=px(13))
@@ -1516,6 +2498,65 @@ class App:
 
     def toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost_var.get())
+
+    def toggle_startup(self):
+        enabled = self.startup_var.get()
+        try:
+            set_startup_enabled(enabled)
+        except OSError as error:
+            self.startup_var.set(not enabled)
+            self.log_msg(f"Could not change Windows startup: {error}")
+            messagebox.showerror(
+                "Windows startup",
+                f"Windows could not update the startup setting.\n\n{error}",
+                parent=self.root,
+            )
+            return
+        state = "enabled" if enabled else "disabled"
+        self.log_msg(f"Start with Windows {state}.")
+
+    def run_in_background(self):
+        if self.closing:
+            return
+        was_visible = self.root.state() != "withdrawn"
+        if not self.tray.start():
+            reason = self.tray.why_failed()
+            if not was_visible:
+                self.restore_window()
+            self.log_msg(f"Could not run in background: {reason}.")
+            messagebox.showerror(
+                "Run in background",
+                f"The notification-area icon could not be created ({reason}).\n\n"
+                "The app will stay visible so you can still control it.",
+                parent=self.root,
+            )
+            return
+        self.log_msg("Running in background. Click the tray icon to reopen.")
+        self.root.withdraw()
+        if was_visible:
+            self.toast.show(
+                "Running in background",
+                "Click the tray icon to reopen the app.",
+                accent=BLUE,
+            )
+
+    def _on_tray_open(self):
+        if not self.closing:
+            self.root.after(0, self.restore_window)
+
+    def _on_tray_exit(self):
+        if not self.closing:
+            self.root.after(0, self.on_close)
+
+    def restore_window(self):
+        if self.closing:
+            return
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.toggle_topmost()
+        user32.SetForegroundWindow(frame_hwnd(self.root))
+        self.toast.prepare()
 
     def log_msg(self, msg):
         self.log.config(state="normal")
@@ -1641,13 +2682,17 @@ class App:
             self.stop_evt.wait(interval)
 
     def on_close(self):
+        if self.closing:
+            return
+        self.closing = True
         self.stop_evt.set()
         self.hotkey.stop()
+        self.tray.stop()
         self.toast.destroy()
         self.root.destroy()
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    App(root)
+    App(root, start_hidden=BACKGROUND_ARGUMENT in sys.argv[1:])
     root.mainloop()

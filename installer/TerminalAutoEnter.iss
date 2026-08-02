@@ -3,9 +3,13 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.5.0"
-#define MyAppPublisher "Dahbi Moad"
+#define MyAppVersion "1.6.0"
+; Publisher is the company, copyright is the author. Windows shows the publisher
+; in Settings > Apps and on the SmartScreen prompt, so it carries the branding.
+#define MyAppPublisher "iSoutien"
+#define MyAppCopyright "Copyright (c) 2026 Moad Dahbi"
 #define MyAppURL "https://github.com/dahbimoad/TerminalAutoEnter"
+#define MyPublisherURL "https://isoutien.com"
 #define MyAppExeName "TerminalAutoEnter.exe"
 
 [Setup]
@@ -15,9 +19,17 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-AppPublisherURL={#MyAppURL}
+AppPublisherURL={#MyPublisherURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
+AppCopyright={#MyAppCopyright}
+; Properties > Details on Setup.exe itself, so the installer is not anonymous
+; either. The app exe gets the same fields from PyInstaller (see build.ps1).
+VersionInfoVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright={#MyAppCopyright}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} Setup
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -57,3 +69,21 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; In-app updates run this setup silently with /RELAUNCH=1 (plus /BACKGROUND=1 if
+; the app was in the tray), so the new build comes straight back up on its own.
+; A silent run skips the entry above, which is why this second one exists.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:RelaunchParameters}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+function RelaunchParameters(Value: string): string;
+begin
+  if ExpandConstant('{param:BACKGROUND|0}') = '1' then
+    Result := '--background'
+  else
+    Result := '';
+end;
