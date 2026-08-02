@@ -99,7 +99,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.0"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.6.1"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"

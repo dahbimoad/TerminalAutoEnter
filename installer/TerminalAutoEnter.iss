@@ -3,7 +3,7 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 ; Publisher is the company, copyright is the author. Windows shows the publisher
 ; in Settings > Apps and on the SmartScreen prompt, so it carries the branding.
 #define MyAppPublisher "iSoutien"
@@ -42,7 +42,8 @@ SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 ; A running copy locks the exe and holds the global hotkey, so close it first,
-; otherwise the freshly installed copy starts up with no hotkey.
+; otherwise the freshly installed copy starts up with no hotkey. This alone is
+; not enough, though: see StopRunningApp in [Code].
 CloseApplications=yes
 RestartApplications=no
 Compression=lzma2/max
@@ -62,6 +63,17 @@ Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+[Registry]
+; The app writes both of these itself, so setup never creates them
+; (dontcreatekey). They are listed only so an uninstall does not leave a startup
+; entry pointing at a deleted exe, or the app's own settings, behind. An upgrade
+; is not an uninstall, so "Start with Windows" survives one.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+    ValueType: none; ValueName: "TerminalAutoEnter"; \
+    Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\TerminalAutoEnter"; ValueType: none; \
+    Flags: dontcreatekey uninsdeletekey
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
@@ -75,6 +87,35 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:RelaunchParameters}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
 
 [Code]
+// Restart Manager cannot close this app, so setup used to fail on an install
+// over a running copy with "DeleteFile failed; code 5. Access is denied", and
+// an uninstall left the exe behind. RM closes applications through their
+// windows: in the tray the main window is hidden, and the PyInstaller launcher
+// process that actually holds the exe open has no window at all. Closing it
+// outright is the only thing that works, and it is safe, because every setting
+// the app owns is written to the registry the moment it changes.
+procedure StopRunningApp;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Give Windows a moment to release the file handles.
+  Sleep(1200);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningApp;
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningApp;
+  Result := True;
+end;
+
 function ShouldRelaunch(): Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
