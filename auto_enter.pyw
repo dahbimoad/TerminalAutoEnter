@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 import winreg
 from tkinter import font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import messagebox, ttk, filedialog
 
 
 BACKGROUND_ARGUMENT = "--background"
@@ -99,7 +99,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.1"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.6.2"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
@@ -107,6 +107,11 @@ SETTINGS_REGISTRY_KEY = r"Software\TerminalAutoEnter"
 SKIPPED_VERSION_VALUE = "SkipVersion"
 LAST_CHECK_VALUE = "LastUpdateCheck"
 AUTO_CHECK_VALUE = "AutoUpdateCheck"
+SHOW_PET_VALUE = "ShowPet"
+PET_SIZE_VALUE = "PetSize"
+PET_IDLE_OPACITY_VALUE = "PetIdleOpacity"
+PET_LOCKED_VALUE = "PetLocked"
+PET_IMAGE_PATH_VALUE = "PetImagePath"
 # Inno records a per-user install under "{AppId}_is1".
 INNO_UNINSTALL_KEY = (
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
@@ -1934,6 +1939,355 @@ def _discard(path):
         pass
 
 
+class PetSettingsDialog:
+    def __init__(self, app):
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.title("Pet Settings")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        if app.root.state() != "withdrawn":
+            self.win.transient(app.root)
+        self.win.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.win.bind("<Escape>", lambda _e: self.dismiss())
+        try:
+            self.win.iconbitmap(resource_path("assets", "icon.ico"))
+        except Exception:
+            pass
+        self._build()
+        self.win.update_idletasks()
+        self._centre_on_app()
+        dark_titlebar(self.win)
+        self.win.grab_set()
+        self.win.focus_force()
+
+    def _centre_on_app(self):
+        root = self.app.root
+        
+        # Lock the window size so it doesn't jitter
+        width, height = px(480), px(560)
+        
+        if root.state() == "withdrawn":
+            wl, wt, wr, wb = work_area()
+            x, y = (wl + wr - width) // 2, (wt + wb - height) // 2
+        else:
+            x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - height) // 3
+        self.win.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
+
+    def _build(self):
+        pad = px(28)
+        body = ttk.Frame(self.win, style="TFrame")
+        body.pack(fill="both", expand=True, padx=pad, pady=pad)
+        
+        header_row = ttk.Frame(body, style="TFrame")
+        header_row.pack(fill="x", pady=(0, px(24)))
+        
+        title_frame = ttk.Frame(header_row, style="TFrame")
+        title_frame.pack(side="left")
+        ttk.Label(title_frame, text="Pet Settings", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(title_frame, text="Customize your floating companion.", style="Sub.TLabel").pack(anchor="w", pady=(px(2), 0))
+        
+        self.preview_canvas = tk.Canvas(header_row, width=64, height=64, bg=BG, highlightthickness=0)
+        self.preview_canvas.pack(side="right")
+        self.preview_img = None
+        
+        # 1. Size Selection
+        size_row = ttk.Frame(body, style="TFrame")
+        size_row.pack(fill="x", pady=(0, px(20)))
+        ttk.Label(size_row, text="Size", style="Head.TLabel").pack(anchor="w", pady=(0, px(8)))
+        
+        btn_frame = ttk.Frame(size_row, style="TFrame")
+        btn_frame.pack(anchor="w")
+        self.size_var = tk.StringVar(value=setting_read(PET_SIZE_VALUE, "Medium"))
+        self.size_btns = {}
+        for s in ("Small", "Medium", "Large"):
+            btn = ttk.Button(btn_frame, text=s, style="Ghost.TButton", width=12, command=lambda val=s: self._set_size(val))
+            btn.pack(side="left", padx=(0, px(8)))
+            self.size_btns[s] = btn
+        self._update_size_btns()
+        
+        # 2. Idle Opacity
+        op_row = ttk.Frame(body, style="TFrame")
+        op_row.pack(fill="x", pady=(0, px(20)))
+        
+        op_header = ttk.Frame(op_row, style="TFrame")
+        op_header.pack(fill="x", pady=(0, px(6)))
+        ttk.Label(op_header, text="Idle Opacity", style="Head.TLabel").pack(side="left")
+        self.op_pct_lbl = ttk.Label(op_header, text="100%", style="Sub.TLabel")
+        self.op_pct_lbl.pack(side="right")
+        
+        try:
+            op = int(setting_read(PET_IDLE_OPACITY_VALUE, 100))
+        except (TypeError, ValueError):
+            op = 100
+        self.opacity_var = tk.IntVar(value=op)
+        
+        scale = ttk.Scale(op_row, from_=10, to=100, variable=self.opacity_var, orient="horizontal", command=self._on_opacity_change)
+        scale.pack(fill="x")
+        self._on_opacity_change(op)
+        
+        ttk.Label(op_row, text="Makes the pet transparent when stopped.", style="Sub.TLabel").pack(anchor="w", pady=(px(4), 0))
+        
+        # 3. Custom Image
+        img_row = ttk.Frame(body, style="TFrame")
+        img_row.pack(fill="x", pady=(0, px(20)))
+        ttk.Label(img_row, text="Custom Image", style="Head.TLabel").pack(anchor="w", pady=(0, px(8)))
+        
+        img_ctrls = ttk.Frame(img_row, style="TFrame")
+        img_ctrls.pack(fill="x")
+        
+        self.image_var = tk.StringVar(value=setting_read(PET_IMAGE_PATH_VALUE, ""))
+        self.img_btn = ttk.Button(img_ctrls, text="Browse...", style="Ghost.TButton", command=self._browse_image)
+        self.img_btn.pack(side="left")
+        self.img_clear_btn = ttk.Button(img_ctrls, text="✕", style="GhostDanger.TButton", width=3, command=self._clear_image)
+        self.img_clear_btn.pack(side="left", padx=(px(6), 0))
+        
+        self.img_lbl = ttk.Label(img_ctrls, text="Default", style="Sub.TLabel")
+        self.img_lbl.pack(side="left", padx=(px(12), 0))
+        self._update_img_lbl()
+        
+        # 4. Lock Position
+        lock_row = ttk.Frame(body, style="TFrame")
+        lock_row.pack(fill="x", pady=(0, px(24)))
+        try:
+            locked = int(setting_read(PET_LOCKED_VALUE, 0)) == 1
+        except (TypeError, ValueError):
+            locked = False
+        self.locked_var = tk.BooleanVar(value=locked)
+        ttk.Checkbutton(lock_row, text="Lock position (prevent dragging)", variable=self.locked_var, style="Switch.TCheckbutton").pack(anchor="w")
+
+        # Buttons
+        btns = ttk.Frame(body, style="TFrame")
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Save Settings", style="Accent.TButton", command=self.save).pack(side="right")
+        ttk.Button(btns, text="Cancel", style="Ghost.TButton", command=self.dismiss).pack(side="right", padx=(0, px(10)))
+        
+        self._update_preview()
+
+    def _update_preview(self, *_args):
+        size_str = self.size_var.get()
+        size = 32 if size_str == "Small" else 64 if size_str == "Large" else 48
+        
+        self.preview_canvas.delete("all")
+        
+        img_path = self.image_var.get()
+        if not img_path or not os.path.exists(img_path):
+            img_path = resource_path("assets", f"icon_{size}.png")
+            if not os.path.exists(img_path):
+                img_path = resource_path("assets", "icon_40.png")
+                
+        try:
+            self.preview_img = tk.PhotoImage(file=img_path)
+            self.preview_canvas.create_image(32, 32, image=self.preview_img)
+        except Exception:
+            self.preview_img = None
+            self.preview_canvas.create_oval(32 - size//2 + 4, 32 - size//2 + 4, 32 + size//2 - 4, 32 + size//2 - 4, fill=PANEL, outline=BORDER)
+            
+        ds = max(8, size // 4)
+        dot_x = 32 + size//2 - ds - 2
+        dot_y = 32 + size//2 - ds - 2
+        dot_color = GREEN if self.app.running else RED
+        self.preview_canvas.create_oval(dot_x, dot_y, dot_x + ds, dot_y + ds, fill=dot_color, outline=BG, width=max(1, size//24))
+
+    def _set_size(self, val):
+        self.size_var.set(val)
+        self._update_size_btns()
+        self._update_preview()
+        
+    def _update_size_btns(self):
+        val = self.size_var.get()
+        for s, btn in self.size_btns.items():
+            if s == val:
+                btn.config(text=f" ✓  {s} ", style="Accent.TButton")
+            else:
+                btn.config(text=f" {s} ", style="Ghost.TButton")
+                
+    def _on_opacity_change(self, val):
+        try:
+            pct = int(float(val))
+            self.op_pct_lbl.config(text=f"{pct}%")
+            # Live preview on the real pet
+            if self.app.pet and self.app.pet.win.winfo_exists():
+                self.app.pet.win.attributes("-alpha", pct / 100.0)
+        except:
+            pass
+
+    def _browse_image(self):
+        path = filedialog.askopenfilename(
+            parent=self.win,
+            title="Select Pet Image",
+            filetypes=[("Image Files", "*.png;*.gif"), ("All Files", "*.*")]
+        )
+        if path:
+            self.image_var.set(path)
+            self._update_img_lbl()
+            
+    def _clear_image(self):
+        self.image_var.set("")
+        self._update_img_lbl()
+        
+    def _update_img_lbl(self):
+        path = self.image_var.get()
+        if not path:
+            self.img_lbl.config(text="Default app icon")
+            self.img_clear_btn.pack_forget()
+        else:
+            filename = os.path.basename(path)
+            self.img_lbl.config(text=f"...{filename[-20:]}" if len(filename) > 20 else filename)
+            self.img_clear_btn.pack(side="left", padx=(px(6), 0), after=self.img_btn)
+        self._update_preview()
+
+    def save(self):
+        setting_write(PET_SIZE_VALUE, self.size_var.get())
+        setting_write(PET_IDLE_OPACITY_VALUE, self.opacity_var.get())
+        setting_write(PET_LOCKED_VALUE, 1 if self.locked_var.get() else 0)
+        setting_write(PET_IMAGE_PATH_VALUE, self.image_var.get())
+        
+        self.app.pet.refresh_settings()
+        self.app.log_msg("Pet settings saved.")
+        self.dismiss()
+
+    def dismiss(self):
+        # Revert live preview if canceled
+        if self.app.pet and self.app.pet.win.winfo_exists():
+            self.app.pet.refresh_settings()
+        if hasattr(self.app, 'pet_settings_dialog') and self.app.pet_settings_dialog == self:
+            self.app.pet_settings_dialog = None
+        self.win.grab_release()
+        self.win.destroy()
+
+
+class StatusPet:
+    def __init__(self, app):
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        
+        # Transparent background trick for Windows
+        TRANS_COLOR = "#012345"
+        try:
+            self.win.attributes("-transparentcolor", TRANS_COLOR)
+        except tk.TclError:
+            pass # fallback if not supported
+        self.win.config(bg=TRANS_COLOR)
+        
+        self.canvas = tk.Canvas(self.win, bg=TRANS_COLOR, highlightthickness=0)
+        self.canvas.pack()
+        
+        self.dot_id = None
+        self.image_id = None
+        self.icon_img = None
+        
+        self.x = 0
+        self.y = 0
+        self.visible = False
+        self.locked = False
+        self.idle_opacity = 1.0
+        self.size = 48
+        
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<Double-Button-1>", self.on_double_click)
+        
+        self._place_initial()
+        self.refresh_settings()
+        
+    def _place_initial(self):
+        wl, wt, wr, wb = work_area()
+        # Place it near the bottom right by default
+        x = wr - px(100)
+        y = wb - px(150)
+        self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def refresh_settings(self):
+        size_str = setting_read(PET_SIZE_VALUE, "Medium")
+        if size_str == "Small":
+            self.size = 32
+        elif size_str == "Large":
+            self.size = 64
+        else:
+            self.size = 48
+            
+        self.canvas.config(width=self.size, height=self.size)
+        
+        try:
+            self.locked = int(setting_read(PET_LOCKED_VALUE, 0)) == 1
+        except (TypeError, ValueError):
+            self.locked = False
+            
+        try:
+            self.idle_opacity = max(10, min(100, int(setting_read(PET_IDLE_OPACITY_VALUE, 100)))) / 100.0
+        except (TypeError, ValueError):
+            self.idle_opacity = 1.0
+            
+        img_path = setting_read(PET_IMAGE_PATH_VALUE, "")
+        if not img_path or not os.path.exists(img_path):
+            img_path = resource_path("assets", f"icon_{self.size}.png")
+            if not os.path.exists(img_path):
+                img_path = resource_path("assets", "icon_40.png")
+            
+        try:
+            self.icon_img = tk.PhotoImage(file=img_path)
+        except Exception:
+            self.icon_img = None
+            
+        self.canvas.delete("all")
+        if self.icon_img:
+            self.image_id = self.canvas.create_image(self.size//2, self.size//2, image=self.icon_img)
+        else:
+            self.canvas.create_oval(4, 4, self.size-4, self.size-4, fill=PANEL, outline=BORDER)
+            
+        ds = max(8, self.size // 4)
+        self.dot_id = self.canvas.create_oval(self.size - ds - 2, self.size - ds - 2, self.size - 2, self.size - 2, fill=RED, outline=BG, width=max(1, self.size//24))
+        
+        self.set_status(self.app.running)
+
+    def on_press(self, event):
+        self.x = event.x
+        self.y = event.y
+
+    def on_drag(self, event):
+        if self.locked:
+            return
+        dx = event.x - self.x
+        dy = event.y - self.y
+        x = self.win.winfo_x() + dx
+        y = self.win.winfo_y() + dy
+        self.win.geometry(f"+{x}+{y}")
+        
+    def on_double_click(self, event):
+        self.app.toggle()
+        
+    def set_status(self, running):
+        color = GREEN if running else RED
+        # Delete and recreate the dot instead of itemconfig: the Windows
+        # -transparentcolor layered window does not redraw when a canvas
+        # item's fill is changed in place, so the dot appears stuck.
+        if self.dot_id:
+            self.canvas.delete(self.dot_id)
+        ds = max(8, self.size // 4)
+        self.dot_id = self.canvas.create_oval(
+            self.size - ds - 2, self.size - ds - 2,
+            self.size - 2, self.size - 2,
+            fill=color, outline=BG, width=max(1, self.size // 24),
+        )
+        self.canvas.update_idletasks()
+        opacity = 1.0 if running else self.idle_opacity
+        self.win.attributes("-alpha", opacity)
+        
+    def toggle_visibility(self, visible):
+        self.visible = visible
+        if visible:
+            self.win.deiconify()
+        else:
+            self.win.withdraw()
+            
+    def destroy(self):
+        self.win.destroy()
+
+
 class App:
     def __init__(self, root, start_hidden=False):
         self.root = root
@@ -1961,16 +2315,24 @@ class App:
         # after SCALE, because the card sizes itself from it
         self.toast = Toast(root)
 
+        # Pet
+        self.pet = StatusPet(self)
+        try:
+            self.pet_enabled = int(setting_read(SHOW_PET_VALUE, 1)) == 1
+        except (TypeError, ValueError):
+            self.pet_enabled = True
+        self.pet.toggle_visibility(self.pet_enabled)
+
         root.title("Terminal Auto-Enter")
         if start_hidden:
             root.withdraw()
         # Fit the work area: at 125% the old fixed 884 was taller than the
         # screen, which pushed the Activity log off the bottom edge.
         wl, wt, wr, wb = work_area()
-        width = min(px(910), wr - wl - px(24))
+        width = min(px(980), wr - wl - px(24))
         height = min(px(884), wb - wt - px(24))
         root.geometry(f"{width}x{height}")
-        root.minsize(min(px(754), width), min(px(700), height))
+        root.minsize(min(px(920), width), min(px(700), height))
         root.configure(bg=BG)
         try:
             root.iconbitmap(resource_path("assets", "icon.ico"))
@@ -2108,22 +2470,32 @@ class App:
         ttk.Entry(ctl, textvariable=self.interval_var, width=5,
                   style="Dark.TEntry", justify="center").pack(side="left")
         ttk.Label(ctl, text="sec", style="Sub.TLabel").pack(side="left", padx=(px(8), px(0)))
+        
+        self.background_btn = ttk.Button(
+            ctl, text="▾  Run in background", style="Ghost.TButton",
+            command=self.run_in_background,
+        )
+        self.background_btn.pack(side="right")
+        
+        ctl2 = ttk.Frame(body, style="TFrame")
+        ctl2.pack(fill="x", pady=(px(8), px(0)))
         self.topmost_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(ctl, text="Always on top", variable=self.topmost_var,
+        ttk.Checkbutton(ctl2, text="Always on top", variable=self.topmost_var,
                         style="Switch.TCheckbutton",
                         command=self.toggle_topmost).pack(side="right")
         self.startup_var = tk.BooleanVar(value=startup_is_enabled())
-        ttk.Checkbutton(ctl, text="Start with Windows",
+        ttk.Checkbutton(ctl2, text="Start with Windows",
                         variable=self.startup_var,
                         style="Switch.TCheckbutton",
                         command=self.toggle_startup).pack(
                             side="right", padx=(px(0), px(14))
                         )
-        self.background_btn = ttk.Button(
-            ctl, text="▾  Run in background", style="Ghost.TButton",
-            command=self.run_in_background,
-        )
-        self.background_btn.pack(side="right", padx=(px(0), px(14)))
+        self.pet_var = tk.BooleanVar(value=self.pet_enabled)
+        ttk.Checkbutton(ctl2, text="Show Pet", variable=self.pet_var,
+                        style="Switch.TCheckbutton",
+                        command=self.toggle_pet).pack(side="right", padx=(px(0), px(14)))
+        self.pet_settings_btn = ttk.Button(ctl2, text="⚙ Pet Settings", style="Ghost.TButton", command=self.show_pet_settings)
+        self.pet_settings_btn.pack(side="right", padx=(px(0), px(14)))
 
         self.toggle_topmost()
         self.refresh()
@@ -2485,6 +2857,10 @@ class App:
         style.map("Vertical.TScrollbar", background=[("active", MUTED)])
 
     def set_status(self, running, n=0):
+        self.pet.set_status(running)
+        if hasattr(self, 'pet_settings_dialog') and self.pet_settings_dialog and self.pet_settings_dialog.win.winfo_exists():
+            self.pet_settings_dialog._update_preview()
+            
         if running:
             plural = "s" if n != 1 else ""
             self.dot.config(fg=GREEN)
@@ -2514,6 +2890,18 @@ class App:
             return
         state = "enabled" if enabled else "disabled"
         self.log_msg(f"Start with Windows {state}.")
+
+    def toggle_pet(self):
+        on = self.pet_var.get()
+        setting_write(SHOW_PET_VALUE, 1 if on else 0)
+        self.pet.toggle_visibility(on)
+        self.log_msg("Status pet " + ("shown" if on else "hidden") + ".")
+
+    def show_pet_settings(self):
+        if not hasattr(self, 'pet_settings_dialog') or not self.pet_settings_dialog or not self.pet_settings_dialog.win.winfo_exists():
+            self.pet_settings_dialog = PetSettingsDialog(self)
+        else:
+            self.pet_settings_dialog.win.lift()
 
     def run_in_background(self):
         if self.closing:
@@ -2689,6 +3077,7 @@ class App:
         self.hotkey.stop()
         self.tray.stop()
         self.toast.destroy()
+        self.pet.destroy()
         self.root.destroy()
 
 
