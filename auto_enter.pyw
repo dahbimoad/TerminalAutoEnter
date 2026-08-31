@@ -104,7 +104,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.7.0"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.7.1"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
@@ -1136,11 +1136,10 @@ ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
 WAIT_OBJECT_0 = 0x00000000
 INFINITE = 0xFFFFFFFF
-# Both names carry the AppId, so nothing else on the machine can collide with
-# them. "Local\" scopes them to the sign-in session, which is what we want: a
+# The name carries the AppId, so nothing else on the machine can collide with
+# it. "Local\" scopes it to the sign-in session, which is what we want: a
 # second user signed in at the same time gets their own copy.
-INSTANCE_MUTEX_NAME = "Local\\TerminalAutoEnter-B8E7B2A1-Instance"
-INSTANCE_SHOW_EVENT_NAME = "Local\\TerminalAutoEnter-B8E7B2A1-Show"
+INSTANCE_NAME = "Local\\TerminalAutoEnter-B8E7B2A1"
 
 kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
 kernel32.CreateMutexW.restype = wt.HANDLE
@@ -1159,7 +1158,11 @@ kernel32.WaitForMultipleObjects.restype = wt.DWORD
 class SingleInstance:
     """Decides whether this process is the one copy of the app that runs."""
 
-    def __init__(self):
+    def __init__(self, name=INSTANCE_NAME):
+        # The name is a parameter only so the tests can use one of their own
+        # instead of fighting the copy the user has running.
+        self._mutex_name = name + "-Instance"
+        self._event_name = name + "-Show"
         self._mutex = None
         self._show_event = None
         self._quit_event = None
@@ -1174,7 +1177,7 @@ class SingleInstance:
         auto-reset, so a ring that arrives before anyone is listening is not
         lost: the listener sees it the moment it starts waiting.
         """
-        self._mutex = kernel32.CreateMutexW(None, False, INSTANCE_MUTEX_NAME)
+        self._mutex = kernel32.CreateMutexW(None, False, self._mutex_name)
         if not self._mutex:
             return True  # cannot tell, so run rather than refuse to start
         if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
@@ -1182,14 +1185,14 @@ class SingleInstance:
             self._mutex = None
             return False
         self._show_event = kernel32.CreateEventW(
-            None, False, False, INSTANCE_SHOW_EVENT_NAME
+            None, False, False, self._event_name
         )
         return True
 
     def ring(self):
         """Ask the copy that is already running to show itself."""
         doorbell = kernel32.OpenEventW(
-            EVENT_MODIFY_STATE, False, INSTANCE_SHOW_EVENT_NAME
+            EVENT_MODIFY_STATE, False, self._event_name
         )
         if not doorbell:
             return False

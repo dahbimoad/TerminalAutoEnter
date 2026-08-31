@@ -3,6 +3,7 @@ import importlib.util
 import os
 import threading
 import unittest
+import uuid
 
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +27,7 @@ class RecordingRoot:
 
 class SingleInstanceTests(unittest.TestCase):
     def setUp(self):
+        self.name = r"Local\TerminalAutoEnter-test-" + uuid.uuid4().hex
         self.instances = []
 
     def tearDown(self):
@@ -33,7 +35,9 @@ class SingleInstanceTests(unittest.TestCase):
             instance.release()
 
     def new_instance(self):
-        instance = auto_enter.SingleInstance()
+        # A name of our own, so a real copy of the app running on this machine
+        # neither fails these tests nor is disturbed by them.
+        instance = auto_enter.SingleInstance(self.name)
         self.instances.append(instance)
         return instance
 

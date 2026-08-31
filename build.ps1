@@ -1,6 +1,6 @@
 # Build script for Terminal Auto-Enter.
 # Produces:
-#   dist\TerminalAutoEnter.exe                    (standalone app, PyInstaller)
+#   dist\TerminalAutoEnter\TerminalAutoEnter.exe  (the app folder, PyInstaller)
 #   installer\Output\TerminalAutoEnter-Setup-*.exe (Windows installer, Inno Setup)
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File build.ps1
@@ -55,14 +55,22 @@ VSVersionInfo(
 )
 "@ | Set-Content -Path $versionFile -Encoding UTF8
 
-Write-Host "==> [3/5] Building standalone exe with PyInstaller..." -ForegroundColor Cyan
-python -m PyInstaller --clean --noconfirm --onefile --windowed --name TerminalAutoEnter `
+Write-Host "==> [3/5] Building the app folder with PyInstaller..." -ForegroundColor Cyan
+# --onedir, never --onefile. A onefile exe unpacks Python and sixty-odd DLLs
+# into %TEMP% on every single launch and loads python313.dll out of there. When
+# anything disturbs that unpacking (a virus scanner meeting a brand new unsigned
+# exe seconds after an update wrote it, a temp cleaner, a force-killed copy that
+# left its folder behind) the app dies on the spot with "Failed to load Python
+# DLL ... the specified module could not be found". Shipping those files as real
+# installed files means there is nothing to unpack, nothing left in %TEMP%, one
+# process instead of two, and a much faster start.
+python -m PyInstaller --clean --noconfirm --onedir --windowed --name TerminalAutoEnter `
     --icon assets\icon.ico `
     --version-file $versionFile `
     --add-data "assets\icon.ico;assets" `
     --add-data "assets\icon_40.png;assets" `
     --add-data "assets\icon_64.png;assets" auto_enter.pyw
-if (-not (Test-Path "dist\TerminalAutoEnter.exe")) { throw "PyInstaller build failed." }
+if (-not (Test-Path "dist\TerminalAutoEnter\TerminalAutoEnter.exe")) { throw "PyInstaller build failed." }
 
 Write-Host "==> [4/5] Locating Inno Setup compiler (ISCC.exe)..." -ForegroundColor Cyan
 $iscc = @(

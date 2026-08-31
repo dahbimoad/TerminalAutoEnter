@@ -3,7 +3,7 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.7.1"
 ; Publisher is the company, copyright is the author. Windows shows the publisher
 ; in Settings > Apps and on the SmartScreen prompt, so it carries the branding.
 #define MyAppPublisher "iSoutien"
@@ -59,9 +59,21 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; PyInstaller builds a folder, not a single exe: the app exe sits beside an
+; _internal folder holding Python and its DLLs. Shipping them as real installed
+; files is the whole point, so recurse. (A onefile build unpacked the same DLLs
+; into %TEMP% on every launch, and an update that ran the brand new exe one
+; second after writing it could die with "Failed to load Python DLL".)
+Source: "..\dist\TerminalAutoEnter\*"; DestDir: "{app}"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[UninstallDelete]
+; Anything the app folder picked up that setup did not install itself, so an
+; uninstall leaves no empty folder behind.
+Type: filesandordirs; Name: "{app}\_internal"
+Type: dirifempty; Name: "{app}"
 
 [Registry]
 ; The app writes both of these itself, so setup never creates them
@@ -90,10 +102,11 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:RelaunchParameters}"; Flag
 // Restart Manager cannot close this app, so setup used to fail on an install
 // over a running copy with "DeleteFile failed; code 5. Access is denied", and
 // an uninstall left the exe behind. RM closes applications through their
-// windows: in the tray the main window is hidden, and the PyInstaller launcher
-// process that actually holds the exe open has no window at all. Closing it
+// windows, and in the notification area the app has none to close. Closing it
 // outright is the only thing that works, and it is safe, because every setting
-// the app owns is written to the registry the moment it changes.
+// the app owns is written to the registry the moment it changes. It matters
+// more now than it used to: a running copy holds not just the exe open but
+// every DLL in {app}\_internal as well.
 procedure StopRunningApp;
 var
   ResultCode: Integer;

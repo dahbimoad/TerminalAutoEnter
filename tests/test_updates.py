@@ -10,6 +10,7 @@ from unittest import mock
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_PATH = os.path.join(PROJECT_ROOT, "auto_enter.pyw")
 ISS_PATH = os.path.join(PROJECT_ROOT, "installer", "TerminalAutoEnter.iss")
+BUILD_PATH = os.path.join(PROJECT_ROOT, "build.ps1")
 LOADER = importlib.machinery.SourceFileLoader("auto_enter", APP_PATH)
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 auto_enter = importlib.util.module_from_spec(SPEC)
@@ -194,6 +195,34 @@ class VersionSyncTests(unittest.TestCase):
 
         self.assertIsNotNone(found, "MyAppVersion missing from the Inno script")
         self.assertEqual(auto_enter.APP_VERSION, found.group(1))
+
+
+class PackagingTests(unittest.TestCase):
+    """A onefile build unpacked Python and its DLLs into %TEMP% on every launch
+    and loaded python313.dll from there. An update that started the brand new
+    exe a second after writing it could lose that race and die with "Failed to
+    load Python DLL", which is what shipping real installed files avoids. Going
+    back to onefile would bring the crash back, so say so here."""
+
+    def test_the_app_is_built_as_a_folder_not_a_single_exe(self):
+        with open(BUILD_PATH, encoding="utf-8-sig") as script:
+            build = script.read()
+
+        command = re.search(r"^python -m PyInstaller.*$", build, re.MULTILINE)
+        self.assertIsNotNone(command, "PyInstaller is not called by build.ps1")
+        self.assertIn("--onedir", command.group(0))
+        self.assertNotIn("--onefile", command.group(0))
+
+    def test_the_installer_ships_that_whole_folder(self):
+        with open(ISS_PATH, encoding="utf-8-sig") as script:
+            installer = script.read()
+
+        source = re.search(r"^Source:.*dist.*?$", installer, re.MULTILINE)
+        self.assertIsNotNone(source, "the app is not installed from anywhere")
+        self.assertIn(r"dist\TerminalAutoEnter\*", source.group(0))
+        # Python lives in an _internal subfolder, so a flat copy ships an app
+        # that cannot start.
+        self.assertIn("recursesubdirs", installer)
 
 
 if __name__ == "__main__":
