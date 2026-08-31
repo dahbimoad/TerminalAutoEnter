@@ -33,6 +33,11 @@ from tkinter import messagebox, ttk, filedialog
 
 
 BACKGROUND_ARGUMENT = "--background"
+# At sign-in the taskbar is often not ready to accept a notification-area icon
+# yet, and the app is started before it. Waiting a little beats giving up: 12
+# tries, 2.5s apart, covers a slow sign-in without ever hanging the app.
+BACKGROUND_TRAY_ATTEMPTS = 12
+BACKGROUND_TRAY_RETRY_MS = 2500
 STARTUP_REGISTRY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_VALUE_NAME = "TerminalAutoEnter"
 
@@ -99,7 +104,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.6.2"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.7.0"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
@@ -1115,6 +1120,117 @@ def find_targets():
         t["nested"], t["kind"] != "wt", t["root_pid"], t["pid"]
     ))
     return targets
+
+
+# ---------------------------------------------------------------------------
+# Single instance
+#
+# Two copies fight over everything that is system-wide: only the first one gets
+# Ctrl+Alt+S, both drop an icon in the notification area, and both feed the same
+# terminals, so every Enter lands twice. The sign-in copy starts hidden by
+# design, so launching a second one by accident is easy. A named mutex decides
+# who runs, and a named event is the doorbell the newcomer rings before quitting
+# so the copy already running comes to the front instead.
+# ---------------------------------------------------------------------------
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
+INFINITE = 0xFFFFFFFF
+# Both names carry the AppId, so nothing else on the machine can collide with
+# them. "Local\" scopes them to the sign-in session, which is what we want: a
+# second user signed in at the same time gets their own copy.
+INSTANCE_MUTEX_NAME = "Local\\TerminalAutoEnter-B8E7B2A1-Instance"
+INSTANCE_SHOW_EVENT_NAME = "Local\\TerminalAutoEnter-B8E7B2A1-Show"
+
+kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = wt.HANDLE
+kernel32.CreateEventW.argtypes = [wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateEventW.restype = wt.HANDLE
+kernel32.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+kernel32.OpenEventW.restype = wt.HANDLE
+kernel32.SetEvent.argtypes = [wt.HANDLE]
+kernel32.SetEvent.restype = wt.BOOL
+kernel32.WaitForMultipleObjects.argtypes = [
+    wt.DWORD, ctypes.POINTER(wt.HANDLE), wt.BOOL, wt.DWORD,
+]
+kernel32.WaitForMultipleObjects.restype = wt.DWORD
+
+
+class SingleInstance:
+    """Decides whether this process is the one copy of the app that runs."""
+
+    def __init__(self):
+        self._mutex = None
+        self._show_event = None
+        self._quit_event = None
+        self._thread = None
+
+    def claim(self):
+        """
+        Become THE instance, or report that one is already running.
+
+        The doorbell is created here rather than once the window is up, so a
+        second launch during our own slow start still finds it. The event is
+        auto-reset, so a ring that arrives before anyone is listening is not
+        lost: the listener sees it the moment it starts waiting.
+        """
+        self._mutex = kernel32.CreateMutexW(None, False, INSTANCE_MUTEX_NAME)
+        if not self._mutex:
+            return True  # cannot tell, so run rather than refuse to start
+        if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(self._mutex)
+            self._mutex = None
+            return False
+        self._show_event = kernel32.CreateEventW(
+            None, False, False, INSTANCE_SHOW_EVENT_NAME
+        )
+        return True
+
+    def ring(self):
+        """Ask the copy that is already running to show itself."""
+        doorbell = kernel32.OpenEventW(
+            EVENT_MODIFY_STATE, False, INSTANCE_SHOW_EVENT_NAME
+        )
+        if not doorbell:
+            return False
+        rang = bool(kernel32.SetEvent(doorbell))
+        kernel32.CloseHandle(doorbell)
+        return rang
+
+    def listen(self, root, on_ring):
+        """Call `on_ring` on the Tk thread whenever a second launch rings."""
+        if not self._show_event:
+            return
+        self._quit_event = kernel32.CreateEventW(None, True, False, None)
+        if not self._quit_event:
+            return
+        self._thread = threading.Thread(
+            target=self._wait, args=(root, on_ring), daemon=True
+        )
+        self._thread.start()
+
+    def _wait(self, root, on_ring):
+        doorbells = (wt.HANDLE * 2)(self._show_event, self._quit_event)
+        while True:
+            woken = kernel32.WaitForMultipleObjects(2, doorbells, False, INFINITE)
+            if woken != WAIT_OBJECT_0:
+                return  # release() asked us to stop, or the wait itself broke
+            try:
+                root.after(0, on_ring)
+            except tk.TclError:
+                return  # the window is already gone
+
+    def release(self):
+        """Stop listening and let the next launch have the name."""
+        if self._quit_event:
+            kernel32.SetEvent(self._quit_event)
+        if self._thread is not None:
+            self._thread.join(1)
+            self._thread = None
+        for handle in (self._show_event, self._quit_event, self._mutex):
+            if handle:
+                kernel32.CloseHandle(handle)
+        self._show_event = self._quit_event = self._mutex = None
 
 
 class HotkeyListener:
@@ -2289,8 +2405,9 @@ class StatusPet:
 
 
 class App:
-    def __init__(self, root, start_hidden=False):
+    def __init__(self, root, start_hidden=False, instance=None):
         self.root = root
+        self.instance = instance
         self.closing = False
         self.running = False
         self.worker = None
@@ -2506,7 +2623,7 @@ class App:
         # get the notification card on screen while we still hold focus, so no
         # later notification ever has to take it
         if start_hidden:
-            root.after(20, self.run_in_background)
+            root.after(20, self._start_hidden)
         else:
             root.after(20, self.toast.prepare)
 
@@ -2928,6 +3045,48 @@ class App:
                 accent=BLUE,
             )
 
+    def _start_hidden(self):
+        """
+        Take the sign-in launch straight to the notification area.
+
+        This is not run_in_background: at sign-in there is no window to hide and
+        nobody to answer a dialog, and the taskbar may need a few more seconds
+        before it will take an icon at all. So it retries quietly, and only
+        shows the window if the icon never happens, which at least leaves the
+        user something to click instead of an invisible process.
+        """
+        self._claim_tray(1)
+
+    def _claim_tray(self, attempt):
+        if self.closing:
+            return
+        if self.tray.start():
+            self.log_msg("Running in background. Click the tray icon to reopen.")
+            return
+        if attempt < BACKGROUND_TRAY_ATTEMPTS:
+            self.root.after(
+                BACKGROUND_TRAY_RETRY_MS, lambda: self._claim_tray(attempt + 1)
+            )
+            return
+        self.log_msg(
+            f"Could not run in background: {self.tray.why_failed()}. "
+            "Showing the window instead."
+        )
+        self.restore_window()
+
+    def on_second_launch(self):
+        """
+        Someone started the app while this copy was already running.
+
+        That copy has already quit, so all that is left is to make this one
+        visible: from the user's side, launching the app they cannot see simply
+        brings it back.
+        """
+        if self.closing:
+            return
+        self.restore_window()
+        self.log_msg("Already running, so this window came back instead of a second copy.")
+
     def _on_tray_open(self):
         if not self.closing:
             self.root.after(0, self.restore_window)
@@ -3074,6 +3233,8 @@ class App:
             return
         self.closing = True
         self.stop_evt.set()
+        if self.instance is not None:
+            self.instance.release()
         self.hotkey.stop()
         self.tray.stop()
         self.toast.destroy()
@@ -3082,6 +3243,26 @@ class App:
 
 
 if __name__ == "__main__":
+    background = BACKGROUND_ARGUMENT in sys.argv[1:]
+    instance = SingleInstance()
+    if not instance.claim():
+        # A copy is already running. Ring its doorbell so it shows itself and
+        # leave, unless this is the silent sign-in launch, which has nothing to
+        # ask for: the copy already running IS the startup copy.
+        if not background and not instance.ring():
+            # The other copy is not answering (still starting, or wedged). Say
+            # so, otherwise launching the app looks like it did nothing at all.
+            warning = tk.Tk()
+            warning.withdraw()
+            messagebox.showinfo(
+                "Terminal Auto-Enter",
+                "Terminal Auto-Enter is already running.\n\n"
+                "Look for its icon in the notification area, next to the clock.",
+            )
+            warning.destroy()
+        sys.exit(0)
+
     root = tk.Tk()
-    App(root, start_hidden=BACKGROUND_ARGUMENT in sys.argv[1:])
+    app = App(root, start_hidden=background, instance=instance)
+    instance.listen(root, app.on_second_launch)
     root.mainloop()

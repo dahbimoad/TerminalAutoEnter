@@ -15,6 +15,7 @@ It injects the Enter keypress **directly into each terminal's input buffer**, so
 - **Close terminals from the app.** Select any rows and hit **Kill selected** to close those terminals (and whatever is running inside them) without hunting for the right tab.
 - **Runs in the background.** Hide the window and its taskbar button while Auto-Enter keeps working from the Windows notification area.
 - **Starts with Windows.** Enable one checkbox to launch the app in the background whenever you sign in.
+- **One copy, always.** Launching the app while it is already running just brings that window back, so two copies can never feed the same terminals at once.
 - **One-click updates.** Press **Check for updates** and, if there is one, the app downloads and installs the new release for you after you approve it. No background updating, no admin prompt, no reinstall by hand.
 - **Simple.** One window: pick tabs, set an interval, Start. Always-on-top is there if you want it, off by default.
 
@@ -53,6 +54,8 @@ It now taps Enter only in those terminals. Click **Stop** any time. Opened or cl
 Click **Run in background** to hide the window completely from the taskbar. Click the app icon in the Windows notification area to reopen it, or right-click that icon and choose **Exit** to close the app completely. Auto-Enter continues running while the window is hidden.
 
 Enable **Start with Windows** to launch the app automatically when you sign in. Automatic launches start in the notification area without opening the main window. Disable the checkbox to remove the startup entry.
+
+Only one copy of Auto-Enter ever runs. Starting it again (from the desktop, the Start menu, or by double-clicking the exe) brings the copy that is already running back to the front instead of opening a second window, so a hidden startup copy can never end up fighting a second one over the hotkey or feeding your terminals twice.
 
 ### Updates
 
