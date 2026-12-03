@@ -9,6 +9,7 @@ It injects the Enter keypress **directly into each terminal's input buffer**, so
 ## Features
 
 - **Zero interruption.** No focus stealing, no fake global keystrokes. Your other windows are never touched.
+- **Never interrupts your typing.** While you are typing in a terminal, its Enter is held back and only resumes 3 seconds after your last keystroke, so a message you are still writing is never submitted for you. The other terminals keep being fed. (Windows Terminal tabs share one window, so typing in any WT tab holds every WT tab; classic consoles are held individually.) Switch it off with **Pause while I type**.
 - **Multi-terminal.** Feed 2, 3, or however many terminals at once, each targeted individually.
 - **Works with Windows Terminal** (tabbed PowerShell / CMD) **and classic consoles.**
 - **Smart tab labels.** Each row shows the shell, the working folder, the tab title, and what is running inside (Claude shows as `[node]`) so you can tell sessions apart.
@@ -50,6 +51,8 @@ pythonw auto_enter.pyw
 5. Set the interval in seconds (default 3) and click **Start**.
 
 It now taps Enter only in those terminals. Click **Stop** any time. Opened or closed tabs? Click **Refresh** again.
+
+While you are typing in a terminal, that terminal's Enter waits: it resumes 3 seconds after your last keystroke, so a message you are still writing is never submitted mid-sentence. The other terminals keep being fed. Untick **Pause while I type** to turn this off.
 
 Click **Run in background** to hide the window completely from the taskbar. Click the app icon in the Windows notification area to reopen it, or right-click that icon and choose **Exit** to close the app completely. Auto-Enter continues running while the window is hidden.
 

@@ -3,7 +3,7 @@
 ; Requires dist\TerminalAutoEnter.exe to exist first (see build.ps1).
 
 #define MyAppName "Terminal Auto-Enter"
-#define MyAppVersion "1.7.1"
+#define MyAppVersion "1.8.0"
 ; Publisher is the company, copyright is the author. Windows shows the publisher
 ; in Settings > Apps and on the SmartScreen prompt, so it carries the branding.
 #define MyAppPublisher "iSoutien"

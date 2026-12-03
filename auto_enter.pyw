@@ -104,7 +104,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.7.1"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.8.0"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
@@ -113,6 +113,7 @@ SKIPPED_VERSION_VALUE = "SkipVersion"
 LAST_CHECK_VALUE = "LastUpdateCheck"
 AUTO_CHECK_VALUE = "AutoUpdateCheck"
 SHOW_PET_VALUE = "ShowPet"
+PAUSE_WHILE_TYPING_VALUE = "PauseWhileTyping"
 PET_SIZE_VALUE = "PetSize"
 PET_IDLE_OPACITY_VALUE = "PetIdleOpacity"
 PET_LOCKED_VALUE = "PetLocked"
@@ -385,6 +386,20 @@ kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.CloseHandle.restype = wt.BOOL
 kernel32.GetConsoleTitleW.argtypes = [wt.LPWSTR, wt.DWORD]
 kernel32.GetConsoleTitleW.restype = wt.DWORD
+kernel32.GetConsoleWindow.argtypes = []
+kernel32.GetConsoleWindow.restype = wt.HWND
+kernel32.GetTickCount.argtypes = []
+kernel32.GetTickCount.restype = wt.DWORD
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wt.BOOL
 
 # Global hotkey. RegisterHotKey with a NULL window posts WM_HOTKEY to the queue
 # of the THREAD that registered it, so registering and pumping messages must
@@ -725,6 +740,7 @@ _console_lock = threading.Lock()
 
 TH32CS_SNAPPROCESS = 0x00000002
 CONSOLE_CLASS = "ConsoleWindowClass"
+WT_WINDOW_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 TERMINAL_HOSTS = {"windowsterminal.exe", "openconsole.exe"}
 SHELL_NAMES = {"powershell.exe", "pwsh.exe", "cmd.exe"}
 # default titles that say nothing about what the terminal is doing
@@ -895,6 +911,66 @@ def send_enter_to_pid(pid):
                 kernel32.CloseHandle(h)
             kernel32.FreeConsole()
         return ok
+
+
+# ---------------------------------------------------------------------------
+# Typing guard
+#
+# An injected Enter lands in the console input queue whether or not the user
+# is in the middle of typing there, so a short interval can submit a message
+# half-written. The focused terminal is held while keyboard/mouse input is
+# recent and released again TYPING_GRACE_SECONDS after the last keystroke.
+# Windows Terminal tabs share one top-level window, so when that window has
+# focus every WT tab waits; classic consoles match their exact window.
+# ---------------------------------------------------------------------------
+TYPING_GRACE_SECONDS = 3
+
+
+def foreground_terminal():
+    """
+    (hwnd, kind) of the terminal window in front: "classic" for a classic
+    console window, "wt" for a Windows Terminal window, (0, "") for anything
+    else - including the app's own window - and for no window at all.
+    """
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0, ""
+    cls = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, cls, 256)
+    if cls.value == CONSOLE_CLASS:
+        return hwnd, "classic"
+    if cls.value == WT_WINDOW_CLASS:
+        return hwnd, "wt"
+    return 0, ""
+
+
+def idle_milliseconds():
+    """
+    Time since the last keyboard or mouse input in this session. Unknown reads
+    as 0 ("just typed"), because missing a too-early Enter costs a lost
+    message while one delayed Enter costs three seconds.
+    """
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0
+    return (kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
+
+
+def console_window_of(pid):
+    """
+    HWND a shell's console draws into, 0 when it cannot be reached. A classic
+    console reports its visible window; a Windows Terminal tab reports a
+    hidden pseudoconsole window that can never be the foreground window.
+    """
+    with _console_lock:
+        kernel32.FreeConsole()
+        if not kernel32.AttachConsole(pid):
+            return 0
+        try:
+            return kernel32.GetConsoleWindow() or 0
+        finally:
+            kernel32.FreeConsole()
 
 
 def get_process_cwd(pid):
@@ -2419,8 +2495,15 @@ class App:
         self.targets = []      # the filtered rows currently in the tree
         self.by_pid = {}       # pid -> target, for the rows in the tree
         self.checked = set()   # pids ticked for feeding, the real selection
-        self.active = []       # (pid, label) currently being fed by the worker
+        self.active = []       # (pid, label, kind) currently being fed
         self.interval_used = 0.0
+        self.typing_pause_shown = False  # status line currently shows a hold
+        try:
+            self.typing_guard_enabled = int(
+                setting_read(PAUSE_WHILE_TYPING_VALUE, 1)
+            ) == 1
+        except (TypeError, ValueError):
+            self.typing_guard_enabled = True
         self.update_dialog = None
         self.update_busy = False
         self.tray = TrayIcon(
@@ -2590,7 +2673,13 @@ class App:
         ttk.Entry(ctl, textvariable=self.interval_var, width=5,
                   style="Dark.TEntry", justify="center").pack(side="left")
         ttk.Label(ctl, text="sec", style="Sub.TLabel").pack(side="left", padx=(px(8), px(0)))
-        
+        self.typing_guard_var = tk.BooleanVar(value=self.typing_guard_enabled)
+        ttk.Checkbutton(
+            ctl, text="Pause while I type",
+            variable=self.typing_guard_var, style="Switch.TCheckbutton",
+            command=self.toggle_typing_guard,
+        ).pack(side="left", padx=(px(20), px(0)))
+
         self.background_btn = ttk.Button(
             ctl, text="▾  Run in background", style="Ghost.TButton",
             command=self.run_in_background,
@@ -2989,6 +3078,22 @@ class App:
             self.dot.config(fg=MUTED)
             self.status.config(text="Stopped", fg=MUTED)
 
+    def _show_typing_pause(self, paused):
+        """Swap the status line for the duration of a typing hold. Called on
+        the Tk thread, and only on a change, so it never fights set_status."""
+        if paused == self.typing_pause_shown:
+            return
+        self.typing_pause_shown = paused
+        if not self.running:
+            return
+        if paused:
+            self.dot.config(fg=BLUE)
+            self.status.config(text="Holding Enter while you type", fg=BLUE)
+            self.log_msg("You are typing, holding Enter.")
+        else:
+            self.log_msg("Typing stopped, feeding again.")
+            self.set_status(True, len(self.active))
+
     def _on_select(self, _event=None):
         self.sel_lbl.config(text=f"{len(self.checked)} ticked")
 
@@ -3016,6 +3121,16 @@ class App:
         setting_write(SHOW_PET_VALUE, 1 if on else 0)
         self.pet.toggle_visibility(on)
         self.log_msg("Status pet " + ("shown" if on else "hidden") + ".")
+
+    def toggle_typing_guard(self):
+        on = self.typing_guard_var.get()
+        setting_write(PAUSE_WHILE_TYPING_VALUE, 1 if on else 0)
+        self.typing_guard_enabled = on
+        if not on:
+            self._show_typing_pause(False)
+        self.log_msg(
+            "Pausing while you type " + ("enabled." if on else "disabled.")
+        )
 
     def show_pet_settings(self):
         if not hasattr(self, 'pet_settings_dialog') or not self.pet_settings_dialog or not self.pet_settings_dialog.win.winfo_exists():
@@ -3199,9 +3314,10 @@ class App:
         except ValueError:
             self.log_msg("Interval must be a number.")
             return
-        targets = [(t["pid"], t["label"][:40]) for t in chosen]
+        targets = [(t["pid"], t["label"][:40], t["kind"]) for t in chosen]
         self.active = targets
         self.interval_used = interval
+        self.typing_pause_shown = False
         self.stop_evt.clear()
         self.running = True
         self.start_btn.config(text="■  Stop", style="Danger.TButton")
@@ -3219,16 +3335,40 @@ class App:
         self.set_status(False)
         self.log_msg("Stopped.")
 
+    def _held_by_typing(self):
+        """
+        pids whose Enter must wait because the user is typing in them. Only the
+        focused terminal is held; when focus is a Windows Terminal window its
+        tabs cannot be told apart, so every WT tab waits and every classic
+        console carries on.
+        """
+        if not self.typing_guard_enabled:
+            return set()
+        fg_hwnd, fg_kind = foreground_terminal()
+        if not fg_kind or idle_milliseconds() >= TYPING_GRACE_SECONDS * 1000:
+            return set()
+        active = list(self.active)
+        if fg_kind == "wt":
+            return {pid for pid, _label, kind in active if kind == "wt"}
+        return {
+            pid for pid, _label, kind in active
+            if kind == "classic" and console_window_of(pid) == fg_hwnd
+        }
+
     def _loop(self, interval):
         while not self.stop_evt.is_set():
             # copy: kill_selected() can drop entries from self.active mid-run
-            for pid, title in list(self.active):
+            held = self._held_by_typing()
+            for pid, title, _kind in list(self.active):
+                if pid in held:
+                    continue
                 ok = send_enter_to_pid(pid)
                 if not ok:
                     self.root.after(
                         0, self.log_msg,
                         f"⚠ pid {pid} ({title}) not reachable, tab closed? Refresh.",
                     )
+            self.root.after(0, self._show_typing_pause, bool(held))
             self.stop_evt.wait(interval)
 
     def on_close(self):
