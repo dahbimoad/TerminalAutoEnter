@@ -104,7 +104,7 @@ def set_startup_enabled(enabled):
 # is no server to run. Everything here is deliberately UI-free and failure
 # tolerant: a check that cannot reach GitHub must never disturb the app.
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.8.0"  # keep in step with MyAppVersion in the Inno script
+APP_VERSION = "1.9.0"  # keep in step with MyAppVersion in the Inno script
 UPDATE_REPO = "dahbimoad/TerminalAutoEnter"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
@@ -114,6 +114,7 @@ LAST_CHECK_VALUE = "LastUpdateCheck"
 AUTO_CHECK_VALUE = "AutoUpdateCheck"
 SHOW_PET_VALUE = "ShowPet"
 PAUSE_WHILE_TYPING_VALUE = "PauseWhileTyping"
+TYPING_GRACE_VALUE = "TypingGraceSeconds"  # REG_SZ, so fractions survive
 PET_SIZE_VALUE = "PetSize"
 PET_IDLE_OPACITY_VALUE = "PetIdleOpacity"
 PET_LOCKED_VALUE = "PetLocked"
@@ -919,11 +920,31 @@ def send_enter_to_pid(pid):
 # An injected Enter lands in the console input queue whether or not the user
 # is in the middle of typing there, so a short interval can submit a message
 # half-written. The focused terminal is held while keyboard/mouse input is
-# recent and released again TYPING_GRACE_SECONDS after the last keystroke.
-# Windows Terminal tabs share one top-level window, so when that window has
-# focus every WT tab waits; classic consoles match their exact window.
+# recent and released again a user-chosen number of seconds (the "grace")
+# after the last keystroke. Windows Terminal tabs share one top-level window,
+# so when that window has focus every WT tab waits; classic consoles match
+# their exact window.
 # ---------------------------------------------------------------------------
-TYPING_GRACE_SECONDS = 3
+TYPING_GRACE_DEFAULT = 3.0
+# Below half a second the hold ends between two keystrokes of normal typing;
+# past a minute it reads as "the app stopped working".
+TYPING_GRACE_MIN = 0.5
+TYPING_GRACE_MAX = 60.0
+
+
+def clamp_typing_grace(seconds):
+    """Keep a grace value inside the range the guard is meaningful for."""
+    return min(TYPING_GRACE_MAX, max(TYPING_GRACE_MIN, seconds))
+
+
+def stored_typing_grace():
+    """The saved grace in seconds, or the default when none is saved or the
+    saved text is not a number."""
+    try:
+        saved = float(setting_read(TYPING_GRACE_VALUE, TYPING_GRACE_DEFAULT))
+    except (TypeError, ValueError):
+        return TYPING_GRACE_DEFAULT
+    return clamp_typing_grace(saved)
 
 
 def foreground_terminal():
@@ -948,7 +969,7 @@ def idle_milliseconds():
     """
     Time since the last keyboard or mouse input in this session. Unknown reads
     as 0 ("just typed"), because missing a too-early Enter costs a lost
-    message while one delayed Enter costs three seconds.
+    message while one delayed Enter costs only the grace period.
     """
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
@@ -2498,6 +2519,8 @@ class App:
         self.active = []       # (pid, label, kind) currently being fed
         self.interval_used = 0.0
         self.typing_pause_shown = False  # status line currently shows a hold
+        # read by the worker thread; a float swap is atomic, so no lock needed
+        self.typing_grace_seconds = stored_typing_grace()
         try:
             self.typing_guard_enabled = int(
                 setting_read(PAUSE_WHILE_TYPING_VALUE, 1)
@@ -2679,6 +2702,16 @@ class App:
             variable=self.typing_guard_var, style="Switch.TCheckbutton",
             command=self.toggle_typing_guard,
         ).pack(side="left", padx=(px(20), px(0)))
+        ttk.Label(ctl, text="resume after", style="Sub.TLabel").pack(
+            side="left", padx=(px(10), px(8)))
+        self.typing_grace_var = tk.StringVar(
+            value=f"{self.typing_grace_seconds:g}")
+        grace_entry = ttk.Entry(ctl, textvariable=self.typing_grace_var, width=4,
+                                style="Dark.TEntry", justify="center")
+        grace_entry.pack(side="left")
+        grace_entry.bind("<Return>", self.apply_typing_grace)
+        grace_entry.bind("<FocusOut>", self.apply_typing_grace)
+        ttk.Label(ctl, text="sec", style="Sub.TLabel").pack(side="left", padx=(px(8), px(0)))
 
         self.background_btn = ttk.Button(
             ctl, text="▾  Run in background", style="Ghost.TButton",
@@ -3132,6 +3165,24 @@ class App:
             "Pausing while you type " + ("enabled." if on else "disabled.")
         )
 
+    def apply_typing_grace(self, _event=None):
+        """Take the grace typed in the box: clamp it, save it, and let the
+        running worker pick it up on its next tick. Bad input puts the box
+        back to the value in force."""
+        try:
+            typed = float(self.typing_grace_var.get().replace(",", "."))
+        except ValueError:
+            self.log_msg("Typing pause must be a number of seconds.")
+            self.typing_grace_var.set(f"{self.typing_grace_seconds:g}")
+            return
+        grace = clamp_typing_grace(typed)
+        self.typing_grace_var.set(f"{grace:g}")
+        if grace == self.typing_grace_seconds:
+            return
+        self.typing_grace_seconds = grace
+        setting_write(TYPING_GRACE_VALUE, f"{grace:g}")
+        self.log_msg(f"Enter now resumes {grace:g}s after you stop typing.")
+
     def show_pet_settings(self):
         if not hasattr(self, 'pet_settings_dialog') or not self.pet_settings_dialog or not self.pet_settings_dialog.win.winfo_exists():
             self.pet_settings_dialog = PetSettingsDialog(self)
@@ -3305,6 +3356,8 @@ class App:
             self.start()
 
     def start(self):
+        # a value typed but not yet confirmed with Enter/Tab still counts
+        self.apply_typing_grace()
         chosen = self.selected_targets()
         if not chosen:
             self.log_msg("Nothing ticked. Tick at least one terminal.")
@@ -3345,7 +3398,7 @@ class App:
         if not self.typing_guard_enabled:
             return set()
         fg_hwnd, fg_kind = foreground_terminal()
-        if not fg_kind or idle_milliseconds() >= TYPING_GRACE_SECONDS * 1000:
+        if not fg_kind or idle_milliseconds() >= self.typing_grace_seconds * 1000:
             return set()
         active = list(self.active)
         if fg_kind == "wt":
